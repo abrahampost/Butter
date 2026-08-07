@@ -58,6 +58,7 @@ butter path/to/program.butter                # run a file
 butter --stdin < path/to/program.butter       # read the program from stdin
 butter --disassemble path/to/program.butter   # print compiled bytecode instead of running it
 butter path/to/program.butter -- foo bar      # program sees `args` == ["foo", "bar"]
+butter --version                              # print the butter version
 ```
 
 ## Editor support

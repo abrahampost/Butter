@@ -69,9 +69,20 @@ to `master` — run the first two locally before opening a PR.
 
 ## Releases
 
+`build.zig.zon`'s `.version` is the single source of truth for the
+`butter` CLI's own version: `build.zig` imports it directly and embeds it
+as `build_options.version`, which `butter --version` prints. Before
+tagging a release, bump `.version` in `build.zig.zon` to match the tag
+you're about to push (a commit, not part of the release automation
+itself).
+
 Tagging a commit `vX.Y.Z` and pushing the tag triggers
 `.github/workflows/release.yml`, which:
 
+0. Verifies the tag's version (`vX.Y.Z` -> `X.Y.Z`) matches
+   `build.zig.zon`'s `.version`, failing the release before anything is
+   built or published if they've drifted apart — the only thing keeping
+   a tag and the version binaries self-report in sync.
 1. Builds stripped `ReleaseFast` `butter` and `butter-lsp` binaries for
    the target triples in `build.zig`'s `release` step (`zig build
    release`) and publishes archives of them to a GitHub Release.

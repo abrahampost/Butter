@@ -7,16 +7,20 @@
 //!     butter --disassemble path/to/program.butter
 //!     butter --disassemble --stdin < path/to/program.butter
 //!     butter path/to/program.butter -- foo bar   (program sees `args` == ["foo", "bar"])
+//!     butter --version
 
 const std = @import("std");
 const butter = @import("butter");
+const build_options = @import("build_options");
 
 const usage =
     \\usage: butter [--disassemble] (<file> | --stdin) [-- <program-args>...]
+    \\       butter --version
     \\
     \\  <file>            run the Butter source file at this path
     \\  --stdin           read the Butter source program from standard input
     \\  --disassemble     print compiled bytecode instead of running it
+    \\  --version         print the butter version and exit
     \\  -- <program-args> everything after '--' is passed to the running
     \\                    program as its own `args`, not parsed as CLI flags
     \\
@@ -42,6 +46,7 @@ pub fn main(init: std.process.Init) !void {
 
     var disassemble = false;
     var use_stdin = false;
+    var show_version = false;
     var file_path: ?[]const u8 = null;
     var program_args: []const []const u8 = &.{};
 
@@ -63,11 +68,20 @@ pub fn main(init: std.process.Init) !void {
             disassemble = true;
         } else if (std.mem.eql(u8, arg, "--stdin")) {
             use_stdin = true;
+        } else if (std.mem.eql(u8, arg, "--version")) {
+            show_version = true;
         } else if (file_path != null) {
             printUsageAndExit("error: unexpected extra argument '{s}'", .{arg});
         } else {
             file_path = arg;
         }
+    }
+
+    // Short-circuits before the file/--stdin checks below: `--version`
+    // is valid on its own, with no source to run.
+    if (show_version) {
+        std.debug.print("butter {s}\n", .{build_options.version});
+        return;
     }
 
     if (use_stdin and file_path != null) {
