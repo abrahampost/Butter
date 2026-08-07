@@ -21,6 +21,14 @@ pub const SemanticError = error{
     DuplicateFunction,
     ArityMismatch,
     ReturnOutsideFunction,
+    /// `break` used outside a `while`/`for` body — at the top level, inside
+    /// a function with no enclosing loop, or anywhere else the innermost
+    /// dynamic context isn't a loop. The `break`/`continue` counterpart of
+    /// `ReturnOutsideFunction` (design note 3ag).
+    BreakOutsideLoop,
+    /// `continue` used outside a `while`/`for` body — see
+    /// `BreakOutsideLoop`'s doc comment.
+    ContinueOutsideLoop,
     NotAnArray,
     ArrayUsedAsScalar,
     ArrayLengthMismatch,
@@ -267,6 +275,51 @@ const TypeDecl = struct {
 
 const CollectionKind = enum { map, list };
 
+/// One entry per lexically-enclosing `while`/`for`, pushed by
+/// `compileWhile`/`compileFor` around their body's compilation and popped
+/// once it's done — `Compiler.loops`' stack discipline is what makes
+/// `break`/`continue` always target the INNERMOST loop (no labeled break,
+/// GRAMMAR.bnf design note 3ag): `compileBreak`/`compileContinue` only ever
+/// look at `loops.items[loops.items.len - 1]`.
+const LoopContext = struct {
+    /// Where a `continue` jumps to. A `while`'s condition re-check
+    /// (`loop_start`) is already known before its body compiles, so that
+    /// case needs no backpatch. A `for`'s own INC_LOCAL step is NOT known
+    /// yet at that point — it's only emitted after the body — so a
+    /// `continue` inside a `for` body instead records its jump here and
+    /// `compileFor` backpatches every one once INC_LOCAL's position is
+    /// finally known (the same reason `break_jumps` below is always a
+    /// backpatch list: a loop's exit point is never known until after its
+    /// body compiles, either).
+    continue_target: union(enum) {
+        known: usize,
+        pending: std.ArrayList(usize),
+    },
+    /// JUMP instruction offsets emitted by every `break` seen so far in
+    /// this loop's body, not yet patched — `compileWhile`/`compileFor`
+    /// patches each one to the loop's exit point once that's known, the
+    /// same backpatched-jump idea `compileIf`'s `then_jump`/`else_jump`
+    /// uses, but for an unbounded list of sites instead of just one.
+    break_jumps: std.ArrayList(usize) = .empty,
+    /// `Compiler.scope_depth` at loop entry (for `for`, AFTER its own two
+    /// hidden locals — the end bound and the loop variable — are declared,
+    /// so a `break`/`continue` never re-pops those itself; the loop's own
+    /// `popLocalsAbove` after the exit jump already does). A `break`/
+    /// `continue` mid-body emits one POP per slot of every local declared
+    /// deeper than this — `emitLoopExitPops` counts them the same way
+    /// `popLocalsAbove` does, but without actually removing them from
+    /// `Compiler.locals`, since the rest of the enclosing block may still
+    /// reference them if compilation continues past the `break`/`continue`.
+    scope_depth: usize,
+    /// `Compiler.handler_depth` at loop entry — a `break`/`continue`
+    /// jumping out of a `try` body inside this loop emits one POP_HANDLER
+    /// per handler pushed since loop entry, before its jump. `RET` already
+    /// drops a departing frame's handlers for free (`compileTry`'s doc
+    /// comment on why `return`/`exit` need no special case); `break`/
+    /// `continue` doesn't drop a frame, so this is the explicit equivalent.
+    handler_depth: usize,
+};
+
 /// `self.types`/`Program.struct_types` index the built-in `Error` struct
 /// type (design note 3u) always occupies — `compileModules` registers it
 /// first, before any user struct/enum, specifically so this stays valid.
@@ -423,6 +476,18 @@ pub const Compiler = struct {
     /// True while compiling a function body — the only context in which
     /// `return` is legal (see `SemanticError.ReturnOutsideFunction`).
     in_function: bool = false,
+    /// Stack of lexically-enclosing loops, innermost last — see
+    /// `LoopContext`'s doc comment. Empty outside any `while`/`for` body,
+    /// which is exactly when `break`/`continue` are illegal
+    /// (`SemanticError.BreakOutsideLoop`/`ContinueOutsideLoop`).
+    loops: std.ArrayList(LoopContext) = .empty,
+    /// How many PUSH_HANDLERs (`compileTry`) are active at the point in the
+    /// chunk currently being compiled — incremented/decremented around
+    /// `compileTry`'s own body compilation, read by `compileWhile`/
+    /// `compileFor` when pushing a `LoopContext` (`LoopContext.handler_depth`)
+    /// so a `break`/`continue` inside a `try` knows how many POP_HANDLERs
+    /// its jump needs.
+    handler_depth: usize = 0,
     /// Which `ModuleUnit` (by index, into the slice passed to
     /// `compileModules`) is currently being compiled — a call to one of
     /// its own functions is always visible regardless of `exported`
@@ -466,6 +531,18 @@ pub const Compiler = struct {
     /// `program.deinit` themselves.
     pub fn deinit(self: *Compiler) void {
         self.locals.deinit(self.allocator);
+        // Only non-empty here if compilation aborted mid-loop-body (a
+        // semantic error partway through `compileWhile`/`compileFor`'s own
+        // `compileStmt` call) — the success path already pops and frees
+        // every entry itself once a loop's body finishes compiling.
+        for (self.loops.items) |*loop| {
+            switch (loop.continue_target) {
+                .pending => |*list| list.deinit(self.allocator),
+                .known => {},
+            }
+            loop.break_jumps.deinit(self.allocator);
+        }
+        self.loops.deinit(self.allocator);
         for (self.functions.items) |f| self.allocator.free(f.param_named_refs);
         self.functions.deinit(self.allocator);
         for (self.methods.items) |m| self.allocator.free(m.params);
@@ -832,6 +909,15 @@ pub const Compiler = struct {
         self.scope_depth = 0;
         self.next_slot = 0;
         self.in_function = true;
+        // Always already empty/zero at this point in practice (every
+        // `while`/`for`/`try` pops or decrements what it pushed once its
+        // body finishes compiling, and a function body's compilation only
+        // begins once the previous one either finished cleanly or aborted
+        // the whole compilation) — reset explicitly anyway to mirror
+        // `locals`/`scope_depth`'s own reset above rather than rely on that
+        // invariant silently holding.
+        self.loops.clearRetainingCapacity();
+        self.handler_depth = 0;
         self.current_return_array_size = f.return_array_size;
         self.current_return_type = f.return_type;
         self.current_return_named_ref = info.return_named_ref;
@@ -1400,6 +1486,8 @@ pub const Compiler = struct {
                 _ = try self.chunk.emit(self.allocator, .throw);
             },
             .try_stmt => |t| try self.compileTry(t),
+            .break_stmt => try self.compileBreak(),
+            .continue_stmt => try self.compileContinue(),
         }
     }
 
@@ -1567,6 +1655,51 @@ pub const Compiler = struct {
         }
     }
 
+    /// The cleanup a `break`/`continue` needs to emit before its own jump —
+    /// counted the same way `popLocalsAbove(loop.scope_depth)` would, but
+    /// WITHOUT touching `self.locals` itself: a `break`/`continue` jumps
+    /// past a scope's natural end, not through it, so the rest of the
+    /// enclosing block (if compilation continues past this statement) may
+    /// still reference those same locals by slot.
+    fn emitLoopExitPops(self: *Compiler, loop: *const LoopContext) CompileError!void {
+        var pop_count: u32 = 0;
+        var i = self.locals.items.len;
+        while (i > 0 and self.locals.items[i - 1].depth > loop.scope_depth) : (i -= 1) {
+            pop_count += arraySpecWidth(self.locals.items[i - 1].array);
+        }
+        var p: u32 = 0;
+        while (p < pop_count) : (p += 1) _ = try self.chunk.emit(self.allocator, .pop);
+
+        var h = self.handler_depth;
+        while (h > loop.handler_depth) : (h -= 1) _ = try self.chunk.emit(self.allocator, .pop_handler);
+    }
+
+    /// `break` (design note 3ag) — always targets the innermost enclosing
+    /// loop (`self.loops`' own last entry); see `LoopContext`'s doc comment
+    /// for why there's no labeled form.
+    fn compileBreak(self: *Compiler) CompileError!void {
+        if (self.loops.items.len == 0) return self.fail(SemanticError.BreakOutsideLoop, "break", "'break' used outside a loop body");
+        const loop = &self.loops.items[self.loops.items.len - 1];
+        try self.emitLoopExitPops(loop);
+        const jump = try self.chunk.emit(self.allocator, .jump);
+        try loop.break_jumps.append(self.allocator, jump);
+    }
+
+    /// `continue` — see `compileBreak`'s doc comment; the only difference
+    /// is the jump target (`LoopContext.continue_target`).
+    fn compileContinue(self: *Compiler) CompileError!void {
+        if (self.loops.items.len == 0) return self.fail(SemanticError.ContinueOutsideLoop, "continue", "'continue' used outside a loop body");
+        const loop = &self.loops.items[self.loops.items.len - 1];
+        try self.emitLoopExitPops(loop);
+        switch (loop.continue_target) {
+            .known => |target| _ = try self.chunk.emitWithOperand(self.allocator, .jump, @intCast(target)),
+            .pending => |*list| {
+                const jump = try self.chunk.emit(self.allocator, .jump);
+                try list.append(self.allocator, jump);
+            },
+        }
+    }
+
     fn compileBlock(self: *Compiler, stmts: []ast.Stmt) CompileError!void {
         self.scope_depth += 1;
         for (stmts) |*s| try self.compileStmt(s);
@@ -1616,13 +1749,28 @@ pub const Compiler = struct {
     ///
     /// No POP_HANDLER is emitted before a `return` inside the body: RET
     /// drops the departing frame's handlers itself (ISA.bnf section 14).
-    /// Butter has no `break`/`continue`, so `return`, `exit`, and falling
-    /// off the end are the only other exits, and the latter two need
-    /// nothing extra.
+    /// `exit` and falling off the end need nothing extra either — the
+    /// former halts the whole program, the latter is what the ordinary
+    /// POP_HANDLER right after this body already covers. `break`/
+    /// `continue` (design note 3ag) DO need a special case, since neither
+    /// drops a frame the way RET does: see `Compiler.handler_depth` and
+    /// `emitLoopExitPops`.
     fn compileTry(self: *Compiler, t: ast.StmtKind.Try) CompileError!void {
         const catch_jump = try self.chunk.emitWithOperand(self.allocator, .push_handler, 0);
 
+        // `handler_depth` tracks how many PUSH_HANDLERs are active at each
+        // point in the chunk being compiled, purely so a `break`/`continue`
+        // inside `t.body` (see `LoopContext.handler_depth`) knows how many
+        // POP_HANDLERs its jump needs to emit first. It's back at its
+        // pre-`try` value by the time `t.handler` compiles below: by then
+        // this handler has already been popped, either normally (the
+        // POP_HANDLER right after this block) or by the VM's own unwind on
+        // a throw (`vm.zig`'s `.throw` case decrements `handler_count`
+        // before jumping to the catch target) — either way, `t.handler`
+        // itself is never "inside" this handler's own scope.
+        self.handler_depth += 1;
         try self.compileBlock(t.body);
+        self.handler_depth -= 1;
 
         _ = try self.chunk.emit(self.allocator, .pop_handler);
         const end_jump = try self.chunk.emit(self.allocator, .jump);
@@ -1658,10 +1806,23 @@ pub const Compiler = struct {
         try self.compileExpr(w.condition);
         const exit_jump = try self.chunk.emitWithOperand(self.allocator, .jump_if_false_pop, 0);
 
+        // `loop_start` doubles as a `while`'s own `continue` target — the
+        // condition re-check IS the next-iteration point, unlike `for`
+        // (see `compileFor`'s own `LoopContext` push).
+        try self.loops.append(self.allocator, .{
+            .continue_target = .{ .known = loop_start },
+            .scope_depth = self.scope_depth,
+            .handler_depth = self.handler_depth,
+        });
         try self.compileStmt(w.body);
+        var loop_ctx = self.loops.pop().?;
+
         _ = try self.chunk.emitWithOperand(self.allocator, .jump, @intCast(loop_start));
 
-        self.chunk.patchOperand(exit_jump, @intCast(self.chunk.code.items.len));
+        const exit_target: u32 = @intCast(self.chunk.code.items.len);
+        self.chunk.patchOperand(exit_jump, exit_target);
+        for (loop_ctx.break_jumps.items) |bj| self.chunk.patchOperand(bj, exit_target);
+        loop_ctx.break_jumps.deinit(self.allocator);
     }
 
     /// `for v in start..end body` desugars directly to the same
@@ -1698,12 +1859,43 @@ pub const Compiler = struct {
         _ = try self.chunk.emit(self.allocator, .lt);
         const exit_jump = try self.chunk.emitWithOperand(self.allocator, .jump_if_false_pop, 0);
 
+        // Unlike `while`, a `for`'s next-iteration point (INC_LOCAL, below)
+        // isn't emitted until AFTER its body — so `continue` inside the
+        // body can't just jump to a target known up front the way
+        // `compileWhile` does; it has to record its jump and wait, exactly
+        // like `break` always does (`LoopContext.continue_target`'s doc
+        // comment).
+        try self.loops.append(self.allocator, .{
+            .continue_target = .{ .pending = .empty },
+            .scope_depth = self.scope_depth,
+            .handler_depth = self.handler_depth,
+        });
         try self.compileStmt(f.body);
+        var loop_ctx = self.loops.pop().?;
 
+        const inc_target: u32 = @intCast(self.chunk.code.items.len);
         _ = try self.chunk.emitWithOperand(self.allocator, .inc_local, var_slot);
         _ = try self.chunk.emitWithOperand(self.allocator, .jump, @intCast(loop_start));
 
-        self.chunk.patchOperand(exit_jump, @intCast(self.chunk.code.items.len));
+        // A `break`'s exit point is patched to the SAME target as the
+        // condition's own exit_jump, deliberately: that target is where
+        // this function's own `popLocalsAbove` below pops `end_slot`/
+        // `var_slot` off the stack, so a `break` — which only pops locals
+        // declared INSIDE the body via `emitLoopExitPops`, never this
+        // loop's own two hidden locals — falls through into exactly the
+        // same cleanup an ordinary condition-false exit does.
+        const exit_target: u32 = @intCast(self.chunk.code.items.len);
+        self.chunk.patchOperand(exit_jump, exit_target);
+        for (loop_ctx.break_jumps.items) |bj| self.chunk.patchOperand(bj, exit_target);
+        loop_ctx.break_jumps.deinit(self.allocator);
+
+        switch (loop_ctx.continue_target) {
+            .pending => |*list| {
+                for (list.items) |cj| self.chunk.patchOperand(cj, inc_target);
+                list.deinit(self.allocator);
+            },
+            .known => unreachable, // compileFor always pushes `.pending`
+        }
 
         self.scope_depth -= 1;
         try self.popLocalsAbove(self.scope_depth);
@@ -2755,6 +2947,231 @@ test "compiles a while loop" {
         \\}
     , &buf);
     try std.testing.expectEqualStrings("0\n1\n2\n", output);
+}
+
+// ---- break / continue (GRAMMAR.bnf design note 3ag) -----------------------
+
+test "break exits a while loop early" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\int i := 0
+        \\while i < 10 {
+        \\    if i == 3 {
+        \\        break
+        \\    }
+        \\    print i
+        \\    i := i + 1
+        \\}
+        \\print i
+    , &buf);
+    // The loop never sees i == 3 printed, and stops advancing i right there.
+    try std.testing.expectEqualStrings("0\n1\n2\n3\n", output);
+}
+
+test "continue in a while loop re-checks the condition, skipping the rest of the body" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\int i := 0
+        \\int count := 0
+        \\while i < 5 {
+        \\    i := i + 1
+        \\    if i == 3 {
+        \\        continue
+        \\    }
+        \\    count := count + 1
+        \\}
+        \\print count
+    , &buf);
+    // i runs 1..5; count skips exactly the i == 3 iteration.
+    try std.testing.expectEqualStrings("4\n", output);
+}
+
+test "break exits a for loop early, without running the rest of that iteration" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\int last := -1
+        \\for i in 0..10 {
+        \\    if i == 3 {
+        \\        break
+        \\    }
+        \\    last := i
+        \\}
+        \\print last
+    , &buf);
+    try std.testing.expectEqualStrings("2\n", output);
+}
+
+test "continue in a for loop still runs the increment step, not just the condition re-check" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    // A `continue` that (incorrectly) jumped straight to the condition
+    // re-check the way a `while`'s does would skip INC_LOCAL entirely and
+    // loop on i == 2 forever (see `LoopContext.continue_target`'s doc
+    // comment) — this test would hang, not just report a wrong count, if
+    // that regressed.
+    const output = try runProgram(allocator,
+        \\int count := 0
+        \\for i in 0..5 {
+        \\    if i == 2 {
+        \\        continue
+        \\    }
+        \\    count := count + 1
+        \\}
+        \\print count
+    , &buf);
+    try std.testing.expectEqualStrings("4\n", output);
+}
+
+test "break only exits the innermost enclosing loop" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\int result := 0
+        \\for i in 0..3 {
+        \\    for j in 0..3 {
+        \\        if j == 1 {
+        \\            break
+        \\        }
+        \\        result := result + 1
+        \\    }
+        \\}
+        \\print result
+    , &buf);
+    // The inner loop always runs exactly one iteration (j == 0) before
+    // breaking; the outer loop is never affected and still runs 3 times.
+    try std.testing.expectEqualStrings("3\n", output);
+}
+
+test "continue only affects the innermost enclosing loop" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\int result := 0
+        \\for i in 0..3 {
+        \\    for j in 0..3 {
+        \\        if j == 1 {
+        \\            continue
+        \\        }
+        \\        result := result + 1
+        \\    }
+        \\}
+        \\print result
+    , &buf);
+    // Per outer iteration, the inner loop counts j == 0 and j == 2 (2 hits),
+    // over 3 outer iterations: 6. The outer loop itself never skips.
+    try std.testing.expectEqualStrings("6\n", output);
+}
+
+test "break pops locals declared inside the loop body before jumping, leaving the stack sane" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\int i := 0
+        \\while i < 5 {
+        \\    int x := i * 10
+        \\    if x == 20 {
+        \\        break
+        \\    }
+        \\    i := i + 1
+        \\}
+        \\print i
+    , &buf);
+    // `x` is a local scoped to the while body, deeper than the loop's own
+    // scope; if `break` popped the wrong number of slots for it, `i`
+    // (declared outside the loop) would read back corrupted here.
+    try std.testing.expectEqualStrings("2\n", output);
+}
+
+test "break out of a try body inside a loop emits the handler's own POP_HANDLER" {
+    const allocator = std.testing.allocator;
+    var buf: [128]u8 = undefined;
+    // If `break` failed to emit POP_HANDLER for the inner `try`'s still-
+    // active handler, the later `throw` below would incorrectly unwind to
+    // the STALE inner handler (whose recorded ip/sp point at code that
+    // already ran) instead of the outer one, printing "inner (bug!)"
+    // instead of "outer Boom".
+    const output = try runProgram(allocator,
+        \\int result := 0
+        \\try {
+        \\    while result < 5 {
+        \\        try {
+        \\            result := result + 1
+        \\            if result == 2 {
+        \\                break
+        \\            }
+        \\        } catch inner {
+        \\            print "inner (bug!)"
+        \\        }
+        \\    }
+        \\    throw Error{error: "Boom", message: "", operation: "", path: ""}
+        \\} catch outer {
+        \\    print "outer " + outer.error
+        \\}
+        \\print result
+    , &buf);
+    try std.testing.expectEqualStrings("outer Boom\n2\n", output);
+}
+
+test "break/continue are legal arbitrarily nested under if/blocks/try inside a loop" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\int count := 0
+        \\for i in 0..5 {
+        \\    {
+        \\        if true {
+        \\            try {
+        \\                if i == 1 {
+        \\                    continue
+        \\                }
+        \\                if i == 3 {
+        \\                    break
+        \\                }
+        \\            } catch e {
+        \\                print "unreachable"
+        \\            }
+        \\        }
+        \\    }
+        \\    count := count + 1
+        \\}
+        \\print count
+    , &buf);
+    // i == 0: counted. i == 1: continue, skips the count. i == 2: counted.
+    // i == 3: break, loop ends. Total: 2.
+    try std.testing.expectEqualStrings("2\n", output);
+}
+
+test "break at the top level is a compile error" {
+    const allocator = std.testing.allocator;
+    try expectCompileError(allocator, "break\n", SemanticError.BreakOutsideLoop);
+}
+
+test "continue at the top level is a compile error" {
+    const allocator = std.testing.allocator;
+    try expectCompileError(allocator, "continue\n", SemanticError.ContinueOutsideLoop);
+}
+
+test "break inside a function with no enclosing loop is a compile error" {
+    const allocator = std.testing.allocator;
+    try expectCompileError(allocator,
+        \\func f() -> int {
+        \\    break
+        \\    return 0
+        \\}
+        \\print f()
+    , SemanticError.BreakOutsideLoop);
+}
+
+test "continue inside an if with no enclosing loop is a compile error" {
+    const allocator = std.testing.allocator;
+    try expectCompileError(allocator,
+        \\if true {
+        \\    continue
+        \\}
+    , SemanticError.ContinueOutsideLoop);
 }
 
 test "and short-circuits: a false left operand skips evaluating the right" {

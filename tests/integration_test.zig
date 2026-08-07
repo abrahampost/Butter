@@ -9,10 +9,11 @@
 //! it, and catch regressions a single stage's own unit tests might miss.
 //!
 //! Cases are standard textbook programs/problems (FizzBuzz, factorial,
-//! Fibonacci, sorting, a sieve, gcd/lcm, binary search, Collatz, array
-//! stats, the quadratic formula via the bundled math stdlib, and word stats
-//! via the bundled string stdlib) chosen to exercise recursion, loops,
-//! fixed/generic arrays, bool arrays, and imports together, the way a real
+//! Fibonacci, sorting, a sieve, gcd/lcm, binary search, Collatz, the first
+//! N primes via break/continue-optimized trial division, array stats, the
+//! quadratic formula via the bundled math stdlib, and word stats via the
+//! bundled string stdlib) chosen to exercise recursion, loops, fixed/
+//! generic arrays, bool arrays, and imports together, the way a real
 //! program would.
 
 const std = @import("std");
@@ -303,6 +304,10 @@ test "binary_search: found and not-found cases over a sorted array" {
 
 test "collatz: step counts for the first 20 positive integers" {
     try expectCaseOutput("collatz");
+}
+
+test "break_continue: the first 10 primes via trial division, break-optimized and continue-filtered" {
+    try expectCaseOutput("break_continue");
 }
 
 test "array_stats: sum, float average, min, and max of an array" {

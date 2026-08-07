@@ -887,6 +887,8 @@ pub const Parser = struct {
         if (self.check(.kw_close)) return self.closeStatement();
         if (self.check(.kw_exit)) return self.exitStatement();
         if (self.check(.kw_throw)) return self.throwStatement();
+        if (self.check(.kw_break)) return self.breakStatement();
+        if (self.check(.kw_continue)) return self.continueStatement();
         return self.exprStatement();
     }
 
@@ -934,6 +936,30 @@ pub const Parser = struct {
         const value = try self.expression();
         try self.consumeEnd();
         return ast.Stmt{ .kind = .{ .throw_stmt = value }, .line = line };
+    }
+
+    /// <break-stmt> ::= 'break' <end>
+    ///
+    /// Whether this is actually inside a loop is not a parser concern —
+    /// same split `returnStatement` has with `SemanticError.
+    /// ReturnOutsideFunction`: compiler.zig raises
+    /// `SemanticError.BreakOutsideLoop` if it isn't.
+    fn breakStatement(self: *Parser) Error!ast.Stmt {
+        const line = self.peek().line;
+        _ = self.advance(); // 'break'
+        try self.consumeEnd();
+        return ast.Stmt{ .kind = .break_stmt, .line = line };
+    }
+
+    /// <continue-stmt> ::= 'continue' <end>
+    ///
+    /// See `breakStatement`'s doc comment — same "not a parser concern"
+    /// split, checked as `SemanticError.ContinueOutsideLoop` instead.
+    fn continueStatement(self: *Parser) Error!ast.Stmt {
+        const line = self.peek().line;
+        _ = self.advance(); // 'continue'
+        try self.consumeEnd();
+        return ast.Stmt{ .kind = .continue_stmt, .line = line };
     }
 
     /// <return-stmt> ::= 'return' <expression> <end>
@@ -2614,6 +2640,35 @@ test "exit takes an arbitrary expression, not just a literal" {
     var writer = std.Io.Writer.fixed(&buf);
     try ast.printProgram(&writer, result.program);
     try std.testing.expectEqualStrings("(exit (+ code 1))\n", writer.buffered());
+}
+
+test "parses break and continue as statements" {
+    const allocator = std.testing.allocator;
+    var result = try parseProgramSource(allocator, "while true {\n  break\n  continue\n}\n");
+    defer result.parser.deinit();
+
+    var buf: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try ast.printProgram(&writer, result.program);
+    try std.testing.expectEqualStrings("(while true\n  (block\n    (break)\n    (continue)\n  ))\n", writer.buffered());
+}
+
+test "break/continue are legal arbitrarily nested under if/blocks/try inside a loop (parser doesn't check)" {
+    const allocator = std.testing.allocator;
+    var result = try parseProgramSource(allocator,
+        \\while true {
+        \\  if true {
+        \\    try {
+        \\      break
+        \\    } catch e {
+        \\      continue
+        \\    }
+        \\  }
+        \\}
+        \\
+    );
+    defer result.parser.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.program.len);
 }
 
 test "parses an import declaration" {

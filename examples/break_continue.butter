@@ -1,0 +1,44 @@
+func isPrime(int n) -> bool {
+    if n < 2 {
+        return false
+    }
+    for d in 2..n {
+        # No factor can exceed sqrt(n), so stop checking early.
+        if d * d > n {
+            break
+        }
+        if n % d == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+# Print the first 10 primes.
+int count := 0
+for n in 2..50 {
+    if !isPrime(n) {
+        continue
+    }
+    print n
+    count := count + 1
+    if count == 10 {
+        break
+    }
+}
+
+# A while loop with both: sum every number from 1 up, skipping multiples
+# of 3, until the running total would exceed 50.
+int total := 0
+int i := 0
+while true {
+    i := i + 1
+    if i % 3 == 0 {
+        continue
+    }
+    if total + i > 50 {
+        break
+    }
+    total := total + i
+}
+print total

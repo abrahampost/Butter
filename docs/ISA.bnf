@@ -647,9 +647,41 @@
      loop_start:
        <condition>
        JUMP_IF_FALSE_POP  exit_target
-       <body>
+       <body>                 (* compiled with a loop context pushed —
+                                  see break/continue below *)
        JUMP  loop_start
-     exit_target:
+     exit_target:              (* every pending break-jump is ALSO
+                                  patched here *)
+
+   break/continue (section 3ag): the compiler keeps a stack of "loop
+   contexts", one per lexically-enclosing while-stmt/for-loop, pushed right
+   before `<body>` compiles and popped right after — `break`/`continue`
+   always resolve against the top of that stack (innermost loop only; a
+   compile error, BreakOutsideLoop/ContinueOutsideLoop, if the stack is
+   empty). Each context tracks: (a) `continue`'s own jump target — for a
+   while-stmt this is just `loop_start` (already known, no backpatch
+   needed, since the condition re-check IS the next-iteration point); for
+   a for-loop it isn't known until AFTER `<body>` compiles (see section
+   7's own INC_LOCAL step), so a `continue` there instead records its jump
+   and waits, exactly like (b) an unbounded, backpatched list of `break`
+   JUMP offsets, patched to `exit_target` once it's known — the same
+   backpatched-jump idea if-stmt's `else_target`/`end_target` use above,
+   but for an unbounded list of sites instead of one fixed one. Each
+   `break`/`continue` site first emits: one POP per stack slot of every
+   local declared since loop entry (computed the same way an ordinary
+   end-of-block POP sequence is, but WITHOUT actually removing those
+   locals from the compiler's own bookkeeping, since the rest of the
+   block may still reference them if compilation continues past the
+   `break`/`continue`), then one POP_HANDLER per PUSH_HANDLER (section 14)
+   still active since loop entry — RET already drops a departing frame's
+   handlers for free, which is why `return`/`exit` need no equivalent
+   case, but `break`/`continue` doesn't drop a frame, so this is the
+   explicit stand-in — then its own JUMP.
+
+       [ POP ]*                (* one per local declared since loop entry *)
+       [ POP_HANDLER ]*        (* one per handler pushed since loop entry *)
+       JUMP  loop_start_or_pending   (* continue *)
+       JUMP  exit_target_pending     (* break *)
 
    try-stmt (body, error binding, handler — section 14):
 
@@ -868,6 +900,21 @@
    The hidden end-bound local is given the empty string as its name — never
    a legal IDENTIFIER lexeme — so it can never collide with a name the
    program actually writes.
+
+   BREAK/CONTINUE'S TARGETS HERE, UNLIKE A PLAIN while-stmt'S (section
+   3ag), ARE NOT KNOWN UNTIL AFTER `<body>` COMPILES. A while-stmt's
+   `continue` can jump straight to `loop_start`, since the condition
+   re-check IS the next-iteration point; here they do NOT coincide —
+   INC_LOCAL runs BETWEEN the body and `loop_start`, so a `continue` that
+   jumped to `loop_start` directly would skip it and loop on the same `v`
+   forever. A `continue` inside a for-loop body instead targets INC_LOCAL
+   itself, backpatched once its position is known, exactly like `break`
+   already has to be (its own target, `exit_target`, is equally unknown
+   until after `<body>`). `break`'s `exit_target` is deliberately the SAME
+   position the condition's own JUMP_IF_FALSE_POP patches to — a `break`
+   only pops locals declared INSIDE the body (section 3ag), never this
+   loop's own two hidden locals, so it falls through into exactly the
+   same wrapper-scope cleanup an ordinary condition-false exit does.
 
 
 (* --------------------------------------------------------------------------
@@ -1349,9 +1396,13 @@
    recorded frame count exceeds the post-return frame count. Doing this at
    run time rather than making the compiler emit a POP_HANDLER before each
    in-try `return` keeps it correct for every path out of a frame by
-   construction. Butter has no `break` or `continue`, so `return`, `exit`,
-   and falling off the end are the only ways to leave a try block other than
-   the error path itself, and the latter two need nothing.
+   construction. `exit` and falling off the end need nothing extra either —
+   the former halts the whole program, the latter is exactly what the
+   try-stmt's own POP_HANDLER (section 4) already covers. `break`/
+   `continue` (section 3ag) are different: neither drops a frame the way
+   RET does, so unlike every path above, the COMPILER emits their
+   POP_HANDLERs explicitly, at the break/continue site itself — see
+   section 4's own break/continue codegen note.
 
    A stale or spent handler is worth testing for deliberately, because it is
    NOT observable through the reported error alone: a failure that lands in a

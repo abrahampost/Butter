@@ -11,10 +11,10 @@ need the precise production rules; this doc is a terse example-driven
 index over them, verified against the actual implementation rather than
 just the prose design notes.
 
-There is no `break`/`continue`, no `switch`/`match`, no closures, no
-generics (beyond the one built-in array/reference mechanism), no
-inheritance/interfaces, and no operator overloading beyond what's listed
-below. If a feature isn't in this document, it doesn't exist in Butter.
+There is no `switch`/`match`, no closures, no generics (beyond the one
+built-in array/reference mechanism), no inheritance/interfaces, and no
+operator overloading beyond what's listed below. If a feature isn't in
+this document, it doesn't exist in Butter.
 
 ---
 
@@ -36,13 +36,13 @@ below. If a feature isn't in this document, it doesn't exist in Butter.
 - `.` and `..` are distinct tokens (`..` — range/slice — is checked first,
   so a single `.` never misparses as half of `..`).
 
-### 1.1 Keywords (56, all reserved — cannot be used as identifiers)
+### 1.1 Keywords (58, all reserved — cannot be used as identifiers)
 
 | Category | Keywords |
 |---|---|
 | Literals / types | `true` `false` `null` `int` `float` `bool` `string` `map` `list` |
 | Declarations | `func` `struct` `enum` `import` `export` `return` |
-| Control flow | `if` `else` `while` `for` `in` `or` `and` |
+| Control flow | `if` `else` `while` `for` `in` `or` `and` `break` `continue` |
 | Streams / files | `stdin` `stdout` `stderr` `open` `close` `read` `write` `append` |
 | Collections | `push` `keys` `has` `delete` `len` `join` |
 | JSON / parsing | `json` `stringify` `ord` `chr` |
@@ -299,6 +299,18 @@ for i in 0..10 {          # ascending, step 1, 10 excluded (0..9)
 }
 
 if flag print "on"        # braces optional — body is any single statement/block
+
+int n := 0
+while true {
+    n := n + 1
+    if n % 2 == 0 {
+        continue           # skip even n — back to the condition re-check
+    }
+    if n > 7 {
+        break               # stop the loop entirely
+    }
+    print n                 # 1, 3, 5, 7
+}
 ```
 
 - `if`/`while`/`for` each take a bare statement/block as their body — a
@@ -309,9 +321,17 @@ if flag print "on"        # braces optional — body is any single statement/blo
   fresh loop-scoped `int` — reassigning it inside the body is legal but
   doesn't affect iteration count/bounds beyond the current pass.
   No C-style three-clause form, no descending range, no custom step.
-- **No `break`, no `continue`.** The only ways out of a loop body early
-  are `return` (from a function), `exit` (halts the whole program), or a
-  caught/uncaught error.
+- **`break`/`continue`.** `break` jumps immediately past the innermost
+  enclosing `while`/`for`; `continue` jumps immediately to its next
+  iteration (a `while`'s condition re-check, or a `for`'s increment step
+  then its condition re-check). Both are legal only inside a loop body —
+  anywhere else (top level, inside a function with no enclosing loop) is a
+  compile error. **No labeled form** — always targets the lexically
+  innermost loop, matching the range-only `for` above's minimalism; a
+  `break`/`continue` inside a nested loop can't reach an outer one. Legal
+  arbitrarily nested under `if`/blocks/`try` inside a loop body. Jumping
+  out of a `try` body (§13) abandons that `try`'s own handler along with
+  it, exactly as a `return` from inside one already does.
 - **No `switch`/`match`.**
 
 ---
@@ -709,7 +729,9 @@ try {
 - `return` inside a `try` block returns from the enclosing function
   normally, abandoning the handler. `exit` inside a `try` block still
   halts the **entire program** immediately — not an error, nothing to
-  intercept.
+  intercept. `break`/`continue` (§6) inside a `try` body that's itself
+  inside a loop likewise abandon that `try`'s handler on their way out —
+  same "the block didn't error, it just left another way" treatment.
 - A file opened inside a `try` block that's abandoned mid-way **stays
   open** (the open-file table isn't rewound on unwind) — flushed/closed
   automatically only when the program halts. A handler wanting a

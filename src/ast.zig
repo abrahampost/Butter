@@ -547,6 +547,19 @@ pub const StmtKind = union(enum) {
     /// does (even frames deep), abandons the rest and runs `handler`
     /// instead, with `error_var` bound to a `map` describing the failure.
     try_stmt: Try,
+    /// `break` (design note 3ag) — jumps immediately past the innermost
+    /// enclosing `while`/`for` body. Legal only inside a loop body,
+    /// enforced by compiler.zig (`SemanticError.BreakOutsideLoop`), the
+    /// same way `return_stmt` is only legal inside a function
+    /// (`ReturnOutsideFunction`). No labeled break — always targets the
+    /// lexically innermost loop.
+    break_stmt,
+    /// `continue` — jumps immediately to the innermost enclosing loop's
+    /// next iteration (re-checking a `while`'s condition, or a `for`'s
+    /// increment step). Legal only inside a loop body
+    /// (`SemanticError.ContinueOutsideLoop`), same restriction as
+    /// `break_stmt`.
+    continue_stmt,
 
     pub const VarDecl = struct {
         type: ValueType,
@@ -1141,6 +1154,8 @@ pub fn printStmt(writer: *std.Io.Writer, stmt: *const Stmt, depth: usize) std.Io
             }
             try writer.writeAll("))");
         },
+        .break_stmt => try writer.writeAll("(break)"),
+        .continue_stmt => try writer.writeAll("(continue)"),
     }
 }
 

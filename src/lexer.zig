@@ -66,6 +66,8 @@ pub const TokenType = enum {
     kw_ord,
     kw_chr,
     kw_join,
+    kw_break,
+    kw_continue,
 
     // Operators and punctuation
     plus,
@@ -155,6 +157,8 @@ const keywords = std.StaticStringMap(TokenType).initComptime(.{
     .{ "ord", .kw_ord },
     .{ "chr", .kw_chr },
     .{ "join", .kw_join },
+    .{ "break", .kw_break },
+    .{ "continue", .kw_continue },
 });
 
 pub const Token = struct {
@@ -791,6 +795,12 @@ test "'chr' is recognized as a keyword" {
 
 test "'join' is recognized as a keyword" {
     try expectTokenTypes("join joinx rejoin", &.{ .kw_join, .identifier, .identifier, .eof });
+}
+
+test "'break' and 'continue' are recognized as keywords" {
+    try expectTokenTypes("break continue breakx continuex", &.{
+        .kw_break, .kw_continue, .identifier, .identifier, .eof,
+    });
 }
 
 test "'exists'/'listDir'/'remove'/'rename' are recognized as keywords" {

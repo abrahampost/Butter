@@ -52,6 +52,7 @@ KEYWORD      ::= 'print' | 'if' | 'else' | 'while' | 'or' | 'and'
                | 'now' | 'random'
                | 'struct' | 'enum'
                | 'ord' | 'chr' | 'join'
+               | 'break' | 'continue'
 
 OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
                | '(' | ')' | '{' | '}' | '[' | ']'
@@ -180,6 +181,8 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
                       | <exit-stmt>
                       | <throw-stmt>
                       | <return-stmt>
+                      | <break-stmt>
+                      | <continue-stmt>
                       | <expr-stmt>
 
 <print-stmt>        ::= 'print' <expression> <end>
@@ -197,6 +200,16 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
 (* Legal anywhere a <statement> is, but a semantic error outside a function
    body. *)
 <return-stmt>       ::= 'return' <expression> <end>
+
+(* Legal only inside a `<while-stmt>`/`<for-stmt>` body (design note 3ag) —
+   a semantic error anywhere else, the same "legal position, restricted
+   further by a semantic check" shape <return-stmt> has with function
+   bodies. Always targets the lexically innermost enclosing loop; there is
+   no labeled form. *)
+<break-stmt>        ::= 'break' <end>
+
+(* Same restriction as <break-stmt> (design note 3ag). *)
+<continue-stmt>     ::= 'continue' <end>
 
 <expr-stmt>         ::= <expression> <end>
 
@@ -1155,6 +1168,34 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
    - Range-based only (`for v in start..end body`) — no C-style
      three-clause form, no descending range, no custom step. Sugar over the
      same while-loop pattern every other loop compiles to. *)
+
+(* --- break/continue (design note 3ag) ---
+   - `break` jumps immediately past the innermost enclosing `while`/`for`
+     body's own exit point; `continue` jumps immediately to that loop's
+     next iteration (a `while`'s condition re-check, or a `for`'s
+     increment step, then its condition re-check). Both are STATEMENTS,
+     legal only inside a loop body — `SemanticError.BreakOutsideLoop`/
+     `ContinueOutsideLoop` anywhere else (top level, inside a function with
+     no enclosing loop, or inside an `if`/block/`try` that isn't itself
+     inside a loop), the same restricted-position shape `return` has with
+     `ReturnOutsideFunction`.
+   - NO LABELED FORM — `break`/`continue` always target the lexically
+     INNERMOST enclosing loop, matching this grammar's existing for-loop
+     minimalism (no three-clause form, no descending range, no custom
+     step, above). A `break`/`continue` written inside a nested
+     `while`/`for` can never reach past that inner loop to an outer one.
+   - LEGAL ARBITRARILY NESTED under `if`/blocks/`try` inside a loop body —
+     the loop-body restriction is about the nearest enclosing LOOP, not the
+     nearest enclosing STATEMENT.
+   - INTERACTS WITH `try`/`catch` (design note 3u) the same way any other
+     mid-block exit does: a `break`/`continue` that jumps out of a `try`
+     body abandons that `try`'s own handler along with it — as if the
+     block had run to completion without error — exactly as a `return`
+     from inside a `try` body already does.
+   - `while`/`for` themselves are otherwise unchanged: with no `break`
+     inside it, `while true { ... }` is still perpetual short of
+     `return`/`exit`/`throw`/an uncaught error, exactly as before this
+     feature existed. *)
 
 (* --- import/export ---
    - Function AND struct/enum declarations may be exported/imported (design
