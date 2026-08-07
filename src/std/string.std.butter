@@ -30,40 +30,110 @@
 # to build it once and share it across calls in this pass.
 
 # ---- Character classification --------------------------------------------
-# Each takes a single-character (one-byte) string, matching `ord`'s own
-# "exactly one byte" contract (GRAMMAR.bnf design note 3ab) — calling one
-# of the `ord`-based predicates below with a multi-byte or empty string
-# raises the same `RuntimeError.InvalidCharLength` `ord` itself would.
+# Each takes a `string` of any length (not just one byte) and requires EVERY
+# byte to satisfy the predicate, empty string included — false, since there's
+# no byte to satisfy it (matching Python's `str.isdigit()`/`str.isalpha()`/
+# etc.). A one-byte string, the common case (`s[i..(i+1)]`), is just the
+# one-iteration case of the same loop, so it still behaves exactly as before.
+# Byte codes are checked via the private `*Byte` helpers below rather than
+# calling `ord` on anything but a one-byte slice — `ord` itself still raises
+# `RuntimeError.InvalidCharLength` on anything else (GRAMMAR.bnf design note
+# 3ab).
 
 # Checked via `ord` rather than string-literal comparison because carriage
 # return (byte 13) has no `\r` escape sequence in this language (GRAMMAR.bnf
 # design note 3s only defines `\n`/`\t`/`\\`/`\"`).
-export func isSpace(string c) -> bool {
-    int code := ord(c)
+func isSpaceByte(int code) -> bool {
     return code == 32 or code == 9 or code == 10 or code == 13
 }
 
-export func isDigit(string c) -> bool {
-    int code := ord(c)
+func isDigitByte(int code) -> bool {
     return code >= 48 and code <= 57
 }
 
-export func isUpper(string c) -> bool {
-    int code := ord(c)
+func isUpperByte(int code) -> bool {
     return code >= 65 and code <= 90
 }
 
-export func isLower(string c) -> bool {
-    int code := ord(c)
+func isLowerByte(int code) -> bool {
     return code >= 97 and code <= 122
 }
 
+export func isSpace(string c) -> bool {
+    if len(c) == 0 {
+        return false
+    }
+    for i in 0..len(c) {
+        if !isSpaceByte(ord(c[i..(i + 1)])) {
+            return false
+        }
+    }
+    return true
+}
+
+export func isDigit(string c) -> bool {
+    if len(c) == 0 {
+        return false
+    }
+    for i in 0..len(c) {
+        if !isDigitByte(ord(c[i..(i + 1)])) {
+            return false
+        }
+    }
+    return true
+}
+
+export func isUpper(string c) -> bool {
+    if len(c) == 0 {
+        return false
+    }
+    for i in 0..len(c) {
+        if !isUpperByte(ord(c[i..(i + 1)])) {
+            return false
+        }
+    }
+    return true
+}
+
+export func isLower(string c) -> bool {
+    if len(c) == 0 {
+        return false
+    }
+    for i in 0..len(c) {
+        if !isLowerByte(ord(c[i..(i + 1)])) {
+            return false
+        }
+    }
+    return true
+}
+
+# Per-byte, not `isUpper(c) or isLower(c)` — that would require the WHOLE
+# string to be all-upper or all-lower, rejecting a genuinely alphabetic but
+# mixed-case string like "AbC".
 export func isAlpha(string c) -> bool {
-    return isUpper(c) or isLower(c)
+    if len(c) == 0 {
+        return false
+    }
+    for i in 0..len(c) {
+        int code := ord(c[i..(i + 1)])
+        if !(isUpperByte(code) or isLowerByte(code)) {
+            return false
+        }
+    }
+    return true
 }
 
 export func isAlphaNumeric(string c) -> bool {
-    return isAlpha(c) or isDigit(c)
+    if len(c) == 0 {
+        return false
+    }
+    for i in 0..len(c) {
+        int code := ord(c[i..(i + 1)])
+        if !(isUpperByte(code) or isLowerByte(code) or isDigitByte(code)) {
+            return false
+        }
+    }
+    return true
 }
 
 # ---- Searching -------------------------------------------------------------
