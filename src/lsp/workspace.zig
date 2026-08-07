@@ -36,12 +36,12 @@ pub const ModuleAnalysis = struct {
     text: []const u8,
 };
 
-/// At most one diagnostic per analysis pass — both `module.Loader` and
-/// `compiler.Compiler` are fail-fast (the first error stops the whole
-/// pass), so a single `analyze` call can never surface more than one new
-/// problem. `column` is 1-based when known; a compiler (semantic)
+/// One diagnostic. `column` is 1-based when known; a compiler (semantic)
 /// diagnostic only ever carries a line, so `diagnostics.zig` recovers a
-/// column itself by re-scanning that line for `name`.
+/// column itself by re-scanning that line for `name` — a lex/parse
+/// (syntax) one always has a real `column` already (copied straight from
+/// `module.Diagnostic`, itself copied from `lexer.Diagnostic`/
+/// `parser.Diagnostic`), so `diagnostics.zig` can use it directly instead.
 pub const Diag = struct {
     path: []const u8,
     line: ?usize,
@@ -70,6 +70,14 @@ pub const Analysis = struct {
     /// loader itself already succeeded (see `analyze`'s doc comment on
     /// `rereadSource`) — a rare, gracefully-degraded case, not an error.
     modules: std.StringHashMap(ModuleAnalysis),
+    /// Every lex/parse diagnostic recovered from anywhere in the reached
+    /// import graph (a straight copy of `loader.diagnostics`, arena-backed
+    /// by the same `loader` this `Analysis` keeps alive — see `deinit`).
+    /// Empty means every module reached had a clean lex and parse.
+    diagnostics: []const Diag,
+    /// A semantic (compiler.zig) diagnostic — `null` whenever `diagnostics`
+    /// above is non-empty: compiling a recovered/partial tree for semantic
+    /// errors would be unreliable at best, so `analyze` doesn't even try.
     diagnostic: ?Diag,
 
     pub fn deinit(self: *Analysis) void {
@@ -162,16 +170,7 @@ pub fn analyze(gpa: std.mem.Allocator, io: std.Io, source: []const u8, key: []co
     var modules: std.StringHashMap(ModuleAnalysis) = .init(loader.allocator());
     for (loader.order.items) |m| {
         const text = rereadSource(loader.allocator(), io, m, entry, owned_source) orelse continue;
-        const toks = tk.tokenize(loader.allocator(), text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // The loader already lexed this exact text successfully
-            // moments ago (or it's the in-memory buffer we were handed
-            // directly) — a lex error re-tokenizing it here would mean
-            // the on-disk file changed out from under us mid-analysis.
-            // Degrade the same way a re-read failure does, below, rather
-            // than failing the whole pass over one file's position data.
-            else => continue,
-        };
+        const toks = tk.tokenize(loader.allocator(), text) catch |err| return err;
         const file_symbols = symbols.build(loader.allocator(), m.program, toks, text) catch |err| return err;
         for (file_symbols.imports, 0..) |*imp, i| {
             if (i < m.imports.len) imp.resolved = m.imports[i];
@@ -179,23 +178,44 @@ pub fn analyze(gpa: std.mem.Allocator, io: std.Io, source: []const u8, key: []co
         try modules.put(m.path, .{ .mod = m, .tokens = toks, .symbols = file_symbols, .text = text });
     }
 
-    var compiler = compiler_mod.Compiler.init(gpa);
-    defer compiler.deinit();
-    const units = module.toCompilerUnits(loader.allocator(), loader.order.items, entry) catch |err| return err;
-    var diag: ?Diag = null;
-    if (compiler.compileModules(units.entry_index, units.units)) |chunk| {
-        // Diagnostics-only: the compiled chunk itself is never run or
-        // inspected, only compiled far enough to know whether it COULD
-        // compile — see this file's own doc comment.
-        var owned_chunk = chunk;
-        owned_chunk.deinit(gpa);
-    } else |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        const d = compiler.diagnostic.?;
-        diag = .{ .path = d.path, .line = d.line, .column = null, .name = d.name, .message = d.message };
+    // A straight copy of `loader.diagnostics` into `Diag`s — same borrowed
+    // `path`/`message` strings, just reshaped; arena-backed by the same
+    // `loader` this `Analysis` keeps alive (see `Analysis.diagnostics`'s
+    // doc comment).
+    var syntax_diagnostics: std.ArrayList(Diag) = .empty;
+    for (loader.diagnostics.items) |d| {
+        try syntax_diagnostics.append(loader.allocator(), .{ .path = d.path, .line = d.line, .column = d.column, .message = d.message });
     }
 
-    return .{ .ok = .{ .loader = loader, .gpa = gpa, .entry = entry, .modules = modules, .diagnostic = diag } };
+    // Semantic analysis is skipped entirely when there's already a syntax
+    // diagnostic — compiling a recovered/partial tree for type errors would
+    // be unreliable at best (see `Analysis.diagnostic`'s doc comment).
+    var diag: ?Diag = null;
+    if (syntax_diagnostics.items.len == 0) {
+        var compiler = compiler_mod.Compiler.init(gpa);
+        defer compiler.deinit();
+        const units = module.toCompilerUnits(loader.allocator(), loader.order.items, entry) catch |err| return err;
+        if (compiler.compileModules(units.entry_index, units.units)) |chunk| {
+            // Diagnostics-only: the compiled chunk itself is never run or
+            // inspected, only compiled far enough to know whether it COULD
+            // compile — see this file's own doc comment.
+            var owned_chunk = chunk;
+            owned_chunk.deinit(gpa);
+        } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const d = compiler.diagnostic.?;
+            diag = .{ .path = d.path, .line = d.line, .column = null, .name = d.name, .message = d.message };
+        }
+    }
+
+    return .{ .ok = .{
+        .loader = loader,
+        .gpa = gpa,
+        .entry = entry,
+        .modules = modules,
+        .diagnostics = syntax_diagnostics.items,
+        .diagnostic = diag,
+    } };
 }
 
 /// The source text to tokenize for module `m` — the in-memory buffer
@@ -227,21 +247,28 @@ test "analyze succeeds on a single-file program with no diagnostic" {
         .ok => |*a| {
             defer a.deinit();
             try testing.expect(a.diagnostic == null);
+            try testing.expectEqual(@as(usize, 0), a.diagnostics.len);
             try testing.expect(a.findModule("<test>") != null);
         },
         .fail => return error.TestUnexpectedResult,
     }
 }
 
-test "analyze surfaces a syntax error as a LoadFailure with a line" {
+test "analyze recovers a syntax error into Analysis.diagnostics, not a LoadFailure" {
     const gpa = testing.allocator;
-    const result = try analyze(gpa, testing.io, "int x @ 1\n", "<test>", ".");
+    var result = try analyze(gpa, testing.io, "int x @ 1\n", "<test>", ".");
     switch (result) {
-        .ok => return error.TestUnexpectedResult,
-        .fail => |f| {
-            defer f.deinit(gpa);
-            try testing.expectEqual(@as(?usize, 1), f.line);
+        .ok => |*a| {
+            defer a.deinit();
+            // The lexer recovers from '@' rather than aborting the whole
+            // load — the module still loads and still gets a full symbol
+            // tree, it just also carries the recovered diagnostic.
+            try testing.expectEqual(@as(usize, 1), a.diagnostics.len);
+            try testing.expectEqual(@as(?usize, 1), a.diagnostics[0].line);
+            try testing.expect(a.diagnostic == null); // semantic pass is skipped
+            try testing.expect(a.findModule("<test>") != null);
         },
+        .fail => return error.TestUnexpectedResult,
     }
 }
 
@@ -251,6 +278,7 @@ test "analyze surfaces a semantic error as an Analysis diagnostic, not a LoadFai
     switch (result) {
         .ok => |*a| {
             defer a.deinit();
+            try testing.expectEqual(@as(usize, 0), a.diagnostics.len);
             try testing.expect(a.diagnostic != null);
             try testing.expectEqualStrings("<test>", a.diagnostic.?.path);
         },

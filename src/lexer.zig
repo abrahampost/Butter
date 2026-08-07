@@ -189,7 +189,17 @@ pub const Lexer = struct {
     column: usize = 1,
     start_line: usize = 1,
     start_column: usize = 1,
+    /// Scratch space `fail()` sets — the detail behind whatever `Error` the
+    /// most recent failing call (`next()` or an internal scan it calls)
+    /// returned. Only `tokenizeAll` reads it (copying it into `diagnostics`
+    /// before recovering) — a caller driving `next()` directly reads it the
+    /// same way it always has.
     diagnostic: ?Diagnostic = null,
+    /// Every diagnostic `tokenizeAll` recovered from, in source order.
+    /// Empty means a clean lex. Never touched by `next()` itself — a caller
+    /// that only ever calls `next()` directly (most lexer unit tests) never
+    /// populates this.
+    diagnostics: std.ArrayList(Diagnostic) = .empty,
 
     pub fn init(source: []const u8) Lexer {
         return .{ .source = source };
@@ -415,15 +425,33 @@ pub const Lexer = struct {
         };
     }
 
+    /// Skips forward to just before the next `'\n'` (or to EOF, if there
+    /// isn't one) without emitting a token — recovery from a lex error,
+    /// "escape the bad sequence and pick back up at the next line". Uses
+    /// `advance()` so line/column tracking stays correct; deliberately
+    /// leaves the `'\n'` itself unconsumed so the next `next()` call still
+    /// emits it as an ordinary `.newline` token, keeping the parser's own
+    /// statement boundaries undisturbed by the skip.
+    fn skipToNextLine(self: *Lexer) void {
+        while (!self.isAtEnd() and self.peek() != '\n') _ = self.advance();
+    }
+
     /// Scans the entire source into a caller-owned slice of tokens,
-    /// including a trailing `.eof` token. On lexical error, `self.diagnostic`
-    /// describes what went wrong and where.
-    pub fn tokenizeAll(self: *Lexer, allocator: std.mem.Allocator) (Error || std.mem.Allocator.Error)![]Token {
+    /// including a trailing `.eof` token. Never fails on a lexical error —
+    /// each one is recorded in `self.diagnostics` (in source order) and
+    /// recovered from via `skipToNextLine`, so the returned tokens simply
+    /// omit whatever couldn't be scanned. An empty `self.diagnostics` after
+    /// this returns means every token in the source lexed cleanly.
+    pub fn tokenizeAll(self: *Lexer, allocator: std.mem.Allocator) std.mem.Allocator.Error![]Token {
         var tokens: std.ArrayList(Token) = .empty;
         errdefer tokens.deinit(allocator);
 
         while (true) {
-            const tok = try self.next();
+            const tok = self.next() catch {
+                try self.diagnostics.append(allocator, self.diagnostic.?);
+                self.skipToNextLine();
+                continue;
+            };
             try tokens.append(allocator, tok);
             if (tok.type == .eof) break;
         }

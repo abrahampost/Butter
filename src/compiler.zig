@@ -4889,7 +4889,8 @@ test "map[3] (or list[]) is a parse error: neither ever takes an array suffix" {
     defer allocator.free(tokens);
     var parser = parser_mod.Parser.init(allocator, tokens);
     defer parser.deinit();
-    try std.testing.expectError(parser_mod.Error.UnexpectedToken, parser.parseProgram());
+    _ = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), parser.diagnostics.items.len);
 }
 
 test "push grows a list across a loop, and keys()/has()/delete() round-trip a map" {
@@ -6495,10 +6496,22 @@ test "an interpolated string composes with '+' like any other string" {
     try std.testing.expectEqualStrings("a: 1 b\n", output);
 }
 
-test "a syntax error inside '${...}' is a compile error" {
+test "a syntax error inside '${...}' is recorded as a parse diagnostic" {
+    // A failure inside `${...}` still propagates as an ordinary
+    // `Error.UnexpectedToken` up through the enclosing `print` statement
+    // (parser.zig's `parseInterpExpr` doesn't recover internally) — caught
+    // and recorded by `parseProgram`'s own recovery loop like any other
+    // top-level parse failure, so the whole (only) statement is simply
+    // dropped rather than compiled/run — not a `runProgram` error.
     const allocator = std.testing.allocator;
-    var buf: [64]u8 = undefined;
-    try std.testing.expectError(parser_mod.SyntaxError.UnexpectedToken, runProgram(allocator,
+    var lex = lexer_mod.Lexer.init(
         \\print "bad: ${1 +}"
-    , &buf));
+    );
+    const tokens = try lex.tokenizeAll(allocator);
+    defer allocator.free(tokens);
+    var parser = parser_mod.Parser.init(allocator, tokens);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), parser.diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 0), program.len);
 }

@@ -34,19 +34,27 @@ pub const Diagnostic = struct {
     /// file" (a compile error) from "a problem locating/using this file AS
     /// an import" (a genuine import error) when choosing how to word it.
     line: ?usize = null,
+    /// A lex/parse failure always has one too (copied straight from
+    /// `lexer.Diagnostic`/`parser.Diagnostic`, which — unlike a semantic
+    /// `compiler.Diagnostic` — always know the exact offending token's
+    /// column). `null` for the same resolution-only cases `line` is.
+    column: ?usize = null,
     message: []const u8,
 };
 
 /// Errors the loader itself raises; detail is left in `Loader.diagnostic`.
-/// Also folds in the lexer's and parser's own error sets, since loading a
-/// module means lexing and parsing it — a lex/parse failure in an
-/// imported file is reported exactly like one in the entry file, just
-/// tagged with which file it came from.
+/// Lex/parse problems are NOT in this set — `lexer.Lexer`/`parser.Parser`
+/// both recover from those internally now (see their own doc comments) and
+/// `loadModule` collects them into `Loader.diagnostics` (plural) instead of
+/// aborting, so a module can finish loading despite having some. What's
+/// left here is genuinely fail-fast: a file that doesn't exist, a circular
+/// import, or top-level code in an imported file — none of these have a
+/// "keep going" recovery the way a syntax typo does.
 pub const LoadError = error{
     ImportReadFailed,
     CircularImport,
     ImportedFileHasTopLevelCode,
-} || lexer_mod.Error || parser_mod.Error || std.mem.Allocator.Error;
+} || std.mem.Allocator.Error;
 
 /// One loaded file: its parsed program, plus the modules it directly
 /// `import`s (in source order). `path` is the lexically normalized key
@@ -83,7 +91,22 @@ pub const Loader = struct {
     /// Every module that finished loading, in dependency-first order and
     /// each appearing exactly once — see the module-level doc comment.
     order: std.ArrayList(*Module) = .empty,
+    /// Set only for a fail-fast resolution problem (`ImportReadFailed`/
+    /// `CircularImport`/`ImportedFileHasTopLevelCode`) — the ones that
+    /// still abort the whole load. See `LoadError`'s doc comment.
     diagnostic: ?Diagnostic = null,
+    /// Every lex/parse diagnostic recovered from anywhere in the reached
+    /// import graph, in the order each module was loaded (dependency-first,
+    /// same as `order`), each tagged with the module it came from. `path`/
+    /// `message` need no copying here despite outliving the `Lexer`/
+    /// `Parser` that produced them: `path` is this loader's own arena-owned
+    /// `key`, and `message` is always a `'static` string literal from a
+    /// lexer.zig/parser.zig call site — both already outlive `Loader`
+    /// itself. Empty means every module reached loaded with a clean lex and
+    /// parse; still worth checking even when `loadEntry` returns
+    /// successfully, since a syntax error no longer aborts loading (unlike
+    /// the three `LoadError` cases above).
+    diagnostics: std.ArrayList(Diagnostic) = .empty,
 
     pub fn init(child_allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir) Loader {
         return .{
@@ -139,16 +162,16 @@ pub const Loader = struct {
         defer _ = self.stack.pop();
 
         var lex = lexer_mod.Lexer.init(source);
-        const tokens = lex.tokenizeAll(self.allocator()) catch |err| {
-            self.diagnostic = .{ .path = key, .line = lex.diagnostic.?.line, .message = lex.diagnostic.?.message };
-            return err;
-        };
+        const tokens = try lex.tokenizeAll(self.allocator());
+        for (lex.diagnostics.items) |d| {
+            try self.diagnostics.append(self.allocator(), .{ .path = key, .line = d.line, .column = d.column, .message = d.message });
+        }
 
         var parser = parser_mod.Parser.init(self.allocator(), tokens);
-        const program = parser.parseProgram() catch |err| {
-            self.diagnostic = .{ .path = key, .line = parser.diagnostic.?.line, .message = parser.diagnostic.?.message };
-            return err;
-        };
+        const program = try parser.parseProgram();
+        for (parser.diagnostics.items) |d| {
+            try self.diagnostics.append(self.allocator(), .{ .path = key, .line = d.line, .column = d.column, .message = d.message });
+        }
 
         if (!allow_top_level_code) {
             for (program) |*stmt| {
@@ -370,12 +393,13 @@ test "a lex error in an imported file is reported against that file, with its ow
     var loader = Loader.init(allocator, std.testing.io, tmp.dir);
     defer loader.deinit();
 
-    try std.testing.expectError(
-        lexer_mod.Error.UnexpectedCharacter,
-        loader.loadEntry("import \"bad.butter\"\n", "main.butter", "."),
-    );
-    try std.testing.expectEqualStrings("bad.butter", loader.diagnostic.?.path);
-    try std.testing.expectEqual(@as(?usize, 2), loader.diagnostic.?.line);
+    // The bad character no longer aborts loading — it's recovered from and
+    // recorded — so `loadEntry` succeeds, and the diagnostic shows up in
+    // `loader.diagnostics` (plural) tagged with the file it came from.
+    _ = try loader.loadEntry("import \"bad.butter\"\n", "main.butter", ".");
+    try std.testing.expectEqual(@as(usize, 1), loader.diagnostics.items.len);
+    try std.testing.expectEqualStrings("bad.butter", loader.diagnostics.items[0].path);
+    try std.testing.expectEqual(@as(?usize, 2), loader.diagnostics.items[0].line);
 }
 
 test "a lex/parse error in the ENTRY file itself is also reported with a path and line, same as an import's" {
@@ -386,12 +410,31 @@ test "a lex/parse error in the ENTRY file itself is also reported with a path an
     var loader = Loader.init(allocator, std.testing.io, tmp.dir);
     defer loader.deinit();
 
-    try std.testing.expectError(
-        lexer_mod.Error.UnexpectedCharacter,
-        loader.loadEntry("print 1\nint a @ 2\n", "main.butter", "."),
-    );
-    try std.testing.expectEqualStrings("main.butter", loader.diagnostic.?.path);
-    try std.testing.expectEqual(@as(?usize, 2), loader.diagnostic.?.line);
+    _ = try loader.loadEntry("print 1\nint a @ 2\n", "main.butter", ".");
+    try std.testing.expectEqual(@as(usize, 1), loader.diagnostics.items.len);
+    try std.testing.expectEqualStrings("main.butter", loader.diagnostics.items[0].path);
+    try std.testing.expectEqual(@as(?usize, 2), loader.diagnostics.items[0].line);
+}
+
+test "diagnostics aggregate across the whole import graph, not just one file" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeFile(tmp.dir, std.testing.io, "lib.butter", "export func f() -> int {\n    int := 1\n    return 1\n}\n");
+
+    var loader = Loader.init(allocator, std.testing.io, tmp.dir);
+    defer loader.deinit();
+
+    // A stray bad token in main.butter itself and a missing variable name
+    // in lib.butter are both independently recovered from and both show
+    // up, each tagged with its own file — main's own diagnostic first
+    // (its lex/parse runs before its imports are even walked), lib's
+    // second (found while recursing into that import).
+    _ = try loader.loadEntry("import \"lib.butter\"\nint x @ := 1\nprint 1\n", "main.butter", ".");
+    try std.testing.expectEqual(@as(usize, 2), loader.diagnostics.items.len);
+    try std.testing.expectEqualStrings("main.butter", loader.diagnostics.items[0].path);
+    try std.testing.expectEqualStrings("lib.butter", loader.diagnostics.items[1].path);
 }
 
 test "toCompilerUnits translates a diamond import graph into index-based ModuleUnits" {

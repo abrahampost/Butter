@@ -124,22 +124,30 @@ pub fn main(init: std.process.Init) !void {
     const entry_module = loader.loadEntry(source, entry_key, entry_dir) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
+            // Everything left in `LoadError` is a module-resolution
+            // problem (file not found, circular import, disallowed
+            // top-level code in an import) — never a syntax error; the
+            // lexer/parser recover from those instead of aborting the load
+            // (see `loader.diagnostics`, checked below). There's no one
+            // line in `path` to blame for a resolution problem, hence the
+            // "import error" wording rather than "compile error".
             const diag = loader.diagnostic.?;
-            // A lex/parse failure carries the line it happened on — that's
-            // a syntax problem IN this file (worded like any other compile
-            // error, entry file or import alike). A `line`-less diagnostic
-            // is a genuine module-resolution problem (file not found,
-            // circular import, disallowed top-level code in an import) —
-            // there's no one line in `path` to blame, so it keeps the
-            // "import error" wording instead.
-            if (diag.line) |line| {
-                std.debug.print("compile error in '{s}' at line {d}: {s}\n", .{ diag.path, line, diag.message });
-            } else {
-                std.debug.print("import error in '{s}': {s}\n", .{ diag.path, diag.message });
-            }
+            std.debug.print("import error in '{s}': {s}\n", .{ diag.path, diag.message });
             std.process.exit(1);
         },
     };
+
+    // The load itself succeeded (every module structurally loaded), but
+    // one or more of them may still have had lex/parse problems recovered
+    // from along the way — report every one of those before ever attempting
+    // to compile, same as an unrecovered failure: a program with a known
+    // syntax error still doesn't run, it just doesn't stop at the first one.
+    if (loader.diagnostics.items.len > 0) {
+        for (loader.diagnostics.items) |diag| {
+            std.debug.print("compile error in '{s}' at line {d}: {s}\n", .{ diag.path, diag.line.?, diag.message });
+        }
+        std.process.exit(1);
+    }
 
     const modules = try butter.module.toCompilerUnits(loader.allocator(), loader.order.items, entry_module);
 

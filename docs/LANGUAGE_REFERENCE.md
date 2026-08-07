@@ -1114,7 +1114,7 @@ strings, not Unicode-aware).
 
 | Group | Functions |
 |---|---|
-| Character class (1-byte `string` in) | `isSpace` `isDigit` `isUpper` `isLower` `isAlpha` `isAlphaNumeric` → `bool` |
+| Character class (`string` of any length in) | `isSpace` `isDigit` `isUpper` `isLower` `isAlpha` `isAlphaNumeric` → `bool` — true iff every byte matches (false on `""`) |
 | Search | `indexOf(s,sub) -> int` (-1 if absent; `sub==""` matches at 0) · `contains` · `startsWith` · `endsWith` → `bool` · `count(s,sub) -> int` (non-overlapping; `sub==""` is 0) |
 | Trim | `trimStart` `trimEnd` `trim` |
 | Split/join/replace | `split(s,sep) -> list` (keeps empty pieces; `sep==""` splits into 1-byte pieces) · `replace(s,target,replacement) -> string` (`target==""` returns `s` unchanged) · `repeat(s,n) -> string` |

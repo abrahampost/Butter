@@ -162,7 +162,7 @@ fn utf16OffsetForByte(line: []const u8, target: u32) u32 {
     return units;
 }
 
-pub fn tokenize(allocator: std.mem.Allocator, source: []const u8) (lexer.Error || std.mem.Allocator.Error)![]const Token {
+pub fn tokenize(allocator: std.mem.Allocator, source: []const u8) std.mem.Allocator.Error![]const Token {
     var lex = lexer.Lexer.init(source);
     return lex.tokenizeAll(allocator);
 }
