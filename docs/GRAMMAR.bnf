@@ -502,13 +502,18 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
      syntax; a list index must be an in-bounds INT, a map index any
      string value (insert-or-update on write, `RuntimeError.KeyNotFound` on
      a missing read).
-   - `push(list, v)` grows a list by one, returning its new length. There is
-     no way to remove a list element in this pass.
+   - `push(list, v)` grows a list by one, returning its new length.
    - `keys(m)` returns a fresh list of a map's own keys in insertion order —
      the only way to iterate a map (there is no dedicated foreach form;
      `for i in 0..len(ks) { ks[i] ... }` covers both).
-   - `has(m, k)` / `delete(m, k)` check/remove without the error a bracket
-     read/write would otherwise raise. *)
+   - `has(m, k)` checks presence without the error a bracket read would
+     otherwise raise. `delete` dispatches on its first argument's runtime
+     type, the same way `len` does: `delete(m, k)` removes key `k` from map
+     `m` if present, evaluating to whether it was (absent is a no-op, not an
+     error); `delete(xs, i)` removes and evaluates to the element at index
+     `i` in list `xs`, shifting later elements down — `i` out of range is
+     `RuntimeError.IndexOutOfBounds`, not a no-op. Index-based only; there
+     is no value-based removal. *)
 
 (* --- Strings ---
    - A string is BYTE-indexed, not codepoint-indexed — consistent with the

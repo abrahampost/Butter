@@ -251,9 +251,9 @@ fn optimizeExpr(allocator: std.mem.Allocator, expr: *ast.Expr) std.mem.Allocator
             try optimizeExpr(allocator, h.map);
             try optimizeExpr(allocator, h.key);
         },
-        .map_delete => |d| {
-            try optimizeExpr(allocator, d.map);
-            try optimizeExpr(allocator, d.key);
+        .delete => |d| {
+            try optimizeExpr(allocator, d.container);
+            try optimizeExpr(allocator, d.key_or_index);
         },
         .map_keys => |m| try optimizeExpr(allocator, m),
         .json_parse => |j| try optimizeExpr(allocator, j.count),

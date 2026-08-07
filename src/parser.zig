@@ -1530,14 +1530,19 @@ pub const Parser = struct {
     }
 
     /// <delete-expr> ::= 'delete' '(' <expression> ',' <expression> ')'
+    ///
+    /// Which of `delete(map, key)` / `delete(list, index)` this turns out to
+    /// be isn't known here — the container's type isn't resolved until
+    /// compile time (compiler.zig dispatches on it the same way it does for
+    /// `len`) — so both parse identically into one generic node.
     fn deleteExpr(self: *Parser) Error!*ast.Expr {
         _ = self.advance(); // 'delete'
         _ = try self.expect(.lparen, "expected '(' after 'delete'");
-        const map = try self.expression();
-        _ = try self.expect(.comma, "expected ',' after the map");
-        const key = try self.expression();
-        _ = try self.expect(.rparen, "expected ')' after the key");
-        return self.createExpr(.{ .map_delete = .{ .map = map, .key = key } });
+        const container = try self.expression();
+        _ = try self.expect(.comma, "expected ',' after the container");
+        const key_or_index = try self.expression();
+        _ = try self.expect(.rparen, "expected ')' after the key/index");
+        return self.createExpr(.{ .delete = .{ .container = container, .key_or_index = key_or_index } });
     }
 
     /// <json-expr> ::= 'json' '(' IDENTIFIER ',' <expression> ')'
@@ -2283,6 +2288,7 @@ test "parses push/keys/has/delete/json/stringify as expressions" {
     try expectExprSexpr("keys(m)", "(keys m)");
     try expectExprSexpr("has(m, \"a\")", "(has m \"a\")");
     try expectExprSexpr("delete(m, \"a\")", "(delete m \"a\")");
+    try expectExprSexpr("delete(xs, 0)", "(delete xs 0)");
     try expectExprSexpr("json(buf, n)", "(json buf n)");
     try expectExprSexpr("stringify(m)", "(stringify m)");
 }

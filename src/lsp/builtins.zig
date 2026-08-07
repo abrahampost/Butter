@@ -46,7 +46,7 @@ const table = [_]Entry{
     .{ .kw = .kw_push, .name = "push", .b = .{ .signature = "func push(list, value) -> int", .doc = "Appends value to list, evaluating to the list's new length." } },
     .{ .kw = .kw_keys, .name = "keys", .b = .{ .signature = "func keys(map) -> list", .doc = "A fresh list of map's own keys, in insertion order." } },
     .{ .kw = .kw_has, .name = "has", .b = .{ .signature = "func has(map, key: string) -> bool", .doc = "Whether key is present in map." } },
-    .{ .kw = .kw_delete, .name = "delete", .b = .{ .signature = "func delete(map, key: string) -> bool", .doc = "Removes key from map if present; a no-op (not an error) if it wasn't." } },
+    .{ .kw = .kw_delete, .name = "delete", .b = .{ .signature = "func delete(map, key: string) -> bool\nfunc delete(list, index: int) -> element", .doc = "Map: removes key if present (no-op, not an error, if it wasn't) -> whether it existed. List: removes and returns the element at index, shifting later elements down; IndexOutOfBounds if out of range." } },
     .{ .kw = .kw_json, .name = "json", .b = .{ .signature = "func json(buf: int[], count: int) -> number|bool|null|string|list|map", .doc = "Parses count bytes of buf as JSON text." } },
     .{ .kw = .kw_stringify, .name = "stringify", .b = .{ .signature = "func stringify(value) -> string", .doc = "Renders any value as JSON text (a stream or array reference has no JSON form)." } },
     .{ .kw = .kw_int, .name = "int", .b = .{ .signature = "func int(string) -> int\nfunc int(float) -> int", .doc = "Parses a numeric string, or truncates a float toward zero." } },

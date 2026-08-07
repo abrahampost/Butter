@@ -201,9 +201,13 @@ pub const Expr = union(enum) {
     /// `has(map, key)` — whether `key` is present, without the
     /// `RuntimeError.KeyNotFound` a bracket-read raises for a missing one.
     map_has: MapHas,
-    /// `delete(map, key)` — removes `key` if present, evaluating to whether
-    /// it was.
-    map_delete: MapDelete,
+    /// `delete(container, key_or_index)` — dispatches on the container's
+    /// runtime type the same way `LEN_VALUE` (ISA.bnf section 11) does for
+    /// `len`: `delete(map, key)` removes `key` if present, evaluating to
+    /// whether it was; `delete(list, i)` removes and evaluates to the
+    /// element at index `i`, `RuntimeError.IndexOutOfBounds` if out of
+    /// range — index-based only, no value-based removal.
+    delete: Delete,
     /// `keys(map)` — a fresh `list` of the map's own keys, in insertion
     /// order. How map/list iteration works (`for i in 0..len(ks) { ... }`
     /// instead of a dedicated foreach form (design note 3g).
@@ -249,8 +253,9 @@ pub const Expr = union(enum) {
     list_dir: *Expr,
     /// `remove(path)` — deletes the file or empty directory at `path`,
     /// evaluating to whether anything was removed (same "present and
-    /// removed" split as `map_delete`: removing something already gone is
-    /// a no-op success). Any other failure is `RuntimeError.RemoveFailed`.
+    /// removed" split as `delete`'s map case: removing something already
+    /// gone is a no-op success). Any other failure is
+    /// `RuntimeError.RemoveFailed`.
     path_remove: *Expr,
     /// `rename(from, to)` — moves/renames `from` to `to`, evaluating to
     /// whether `from` existed to be renamed (same "absent is a no-op, not an
@@ -413,9 +418,9 @@ pub const Expr = union(enum) {
         key: *Expr,
     };
 
-    pub const MapDelete = struct {
-        map: *Expr,
-        key: *Expr,
+    pub const Delete = struct {
+        container: *Expr,
+        key_or_index: *Expr,
     };
 
     pub const Join = struct {
@@ -847,11 +852,11 @@ pub fn printExpr(writer: *std.Io.Writer, expr: *const Expr) std.Io.Writer.Error!
             try printExpr(writer, h.key);
             try writer.writeAll(")");
         },
-        .map_delete => |d| {
+        .delete => |d| {
             try writer.writeAll("(delete ");
-            try printExpr(writer, d.map);
+            try printExpr(writer, d.container);
             try writer.writeAll(" ");
-            try printExpr(writer, d.key);
+            try printExpr(writer, d.key_or_index);
             try writer.writeAll(")");
         },
         .map_keys => |m| {

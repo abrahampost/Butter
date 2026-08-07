@@ -1317,7 +1317,11 @@ pub const Compiler = struct {
             .open_file => StaticType.stream,
             .list_push => StaticType{ .scalar = .int },
             .map_has => StaticType{ .scalar = .bool },
-            .map_delete => StaticType{ .scalar = .bool },
+            // `bool` for the map case, but a list's element type isn't
+            // statically tracked (same reason `json_parse` below is null) —
+            // which case this even is isn't known until runtime, so this
+            // can't pick one to report here.
+            .delete => null,
             .map_keys => StaticType{ .scalar = .list },
             .json_parse => null, // the parsed root can be any JSON shape
             .json_stringify => StaticType{ .scalar = .string },
@@ -1975,10 +1979,10 @@ pub const Compiler = struct {
                 try self.compileExpr(h.key);
                 _ = try self.chunk.emit(self.allocator, .map_has);
             },
-            .map_delete => |d| {
-                try self.compileExpr(d.map);
-                try self.compileExpr(d.key);
-                _ = try self.chunk.emit(self.allocator, .map_delete);
+            .delete => |d| {
+                try self.compileExpr(d.container);
+                try self.compileExpr(d.key_or_index);
+                _ = try self.chunk.emit(self.allocator, .delete_value);
             },
             .map_keys => |m| {
                 try self.compileExpr(m);

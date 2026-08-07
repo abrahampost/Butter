@@ -468,11 +468,26 @@
                                                first operand isn't a list.
    MAP_HAS                 ( map key -- bool ) whether key is present, with
                                                no error for a missing one.
-   MAP_DELETE               ( map key -- bool )
-                                               removes key if present
-                                               (freeing its owned key copy,
-                                               decreffing its value); pushes
-                                               whether it existed.
+   DELETE_VALUE             ( container key_or_index -- v )
+                                               what `delete(container,
+                                               key_or_index)` compiles to;
+                                               dispatches on container's
+                                               runtime type same as
+                                               LEN_VALUE below: map ->
+                                               removes key_or_index if
+                                               present (freeing its owned
+                                               key copy, decreffing its
+                                               value), pushes whether it
+                                               existed (bool); list ->
+                                               key_or_index must be INT,
+                                               IndexOutOfBounds if out of
+                                               range, removes and pushes
+                                               the element at that index (a
+                                               pure move — no incref/decref
+                                               — shifting later elements
+                                               down, `orderedRemove`, not a
+                                               swap-remove); else
+                                               TypeMismatch.
    MAP_KEYS                ( map -- list )     a fresh list of fresh
                                                string-value COPIES of map's
                                                own keys (never aliasing the
@@ -1134,7 +1149,7 @@
 
    `Local.collection` is a separate axis from `Local.array` (section 5): a
    map/list local is always exactly one heap-reference slot, addressed via
-   INDEX_GET/INDEX_SET/LIST_PUSH/MAP_HAS/MAP_DELETE/MAP_KEYS/LEN_VALUE, and
+   INDEX_GET/INDEX_SET/LIST_PUSH/MAP_HAS/DELETE_VALUE/MAP_KEYS/LEN_VALUE, and
    the VM re-checks the actual runtime tag before every one of those
    (`TypeMismatch` if it doesn't match what the compiler expected).
    `Local.is_string` is a third, independent axis for the same reason: a
@@ -1557,9 +1572,10 @@
                                                from EITHER attempt — pushes
                                                `false`, not an error: the
                                                same "absent is a no-op" split
-                                               MAP_DELETE (section 11) gives
-                                               a map key, extended to the
-                                               filesystem. Any OTHER failure
+                                               DELETE_VALUE's map case
+                                               (section 11) gives a map key,
+                                               extended to the filesystem.
+                                               Any OTHER failure
                                                (no permission, a NON-EMPTY
                                                directory, an I/O error) is
                                                `RuntimeError.RemoveFailed`
@@ -2153,7 +2169,7 @@
                                                (GRAMMAR.bnf design note 3ac)
                                                compiles to.
 
-   No operand: like MAP_HAS/MAP_DELETE (section 11), both operands are
+   No operand: like MAP_HAS/DELETE_VALUE (section 11), both operands are
    ordinary popped `Value`s, not compile-time constants.
 
    ONE ALLOCATION, NOT N. This is JOIN's entire reason to exist over

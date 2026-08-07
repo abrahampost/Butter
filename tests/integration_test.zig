@@ -11,10 +11,10 @@
 //! Cases are standard textbook programs/problems (FizzBuzz, factorial,
 //! Fibonacci, sorting, a sieve, gcd/lcm, binary search, Collatz, the first
 //! N primes via break/continue-optimized trial division, array stats, the
-//! quadratic formula via the bundled math stdlib, and word stats via the
-//! bundled string stdlib) chosen to exercise recursion, loops, fixed/
-//! generic arrays, bool arrays, and imports together, the way a real
-//! program would.
+//! quadratic formula via the bundled math stdlib, word stats via the
+//! bundled string stdlib, and index-based list deletion alongside map
+//! deletion) chosen to exercise recursion, loops, fixed/generic arrays,
+//! bool arrays, and imports together, the way a real program would.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -312,6 +312,10 @@ test "break_continue: the first 10 primes via trial division, break-optimized an
 
 test "array_stats: sum, float average, min, and max of an array" {
     try expectCaseOutput("array_stats");
+}
+
+test "list_delete: delete(list, i) removes/returns an element and shifts the rest down, alongside delete's unchanged map form" {
+    try expectCaseOutput("list_delete");
 }
 
 test "quadratic_formula: roots via the bundled math stdlib's sqrt/pow" {

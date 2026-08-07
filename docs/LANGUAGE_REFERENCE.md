@@ -496,11 +496,12 @@ print config["width"]          # bracket get -> 100
 config["depth"] := 3           # dynamic key, only possible after the map exists
 print doc["a"]["b"]              # chains
 
-push(nums, 4)                  # -> 4 (new length); no way to remove an element
+push(nums, 4)                  # -> 4 (new length)
 has(config, "height")            # -> true, no error even if missing
 delete(config, "height")          # -> true (existed) / false (didn't) — never errors
+delete(nums, 0)                     # -> 1 (the removed element); shifts the rest down
 keys(config)                        # -> fresh list of keys, insertion order
-len(nums)                            # -> 4
+len(nums)                            # -> 3
 
 map b := config          # aliases the SAME map — b["x"] := 1 is visible through config too
 ```
@@ -518,13 +519,20 @@ map b := config          # aliases the SAME map — b["x"] := 1 is visible throu
   must be an in-bounds `int`; map index any string-shaped value
   (insert-or-update on write, `RuntimeError.KeyNotFound` on a missing
   read).
-- `push(list, v)` → new length. **There is no way to remove a list
-  element** in this language version.
+- `push(list, v)` → new length.
 - `keys(m)` → a **fresh** list of a map's own keys, in insertion order —
   the only way to iterate a map (no dedicated foreach form; combine with
   `for i in 0..len(ks) { ks[i] ... }`).
-- `has(m, k)` / `delete(m, k)` — presence-check / remove, with **no
-  error** for a missing key (unlike a bracket read).
+- `has(m, k)` — presence-check, with **no error** for a missing key
+  (unlike a bracket read).
+- `delete(container, key_or_index)` dispatches on `container`'s runtime
+  type, the same way `len` does: `delete(m, k)` removes key `k` from map
+  `m` if present, evaluating to whether it was — **no error** for a
+  missing key, same as `has`. `delete(xs, i)` removes and evaluates to
+  the **element** at index `i` in list `xs`, shifting later elements
+  down to close the gap (order-preserving, O(n)) — `i` out of range
+  **is** `RuntimeError.IndexOutOfBounds`, unlike the map form's no-op.
+  Index-based only; there is no value-based removal.
 - `len(v)` on a non-bare-array-identifier expression: list → element
   count, map → entry count, string → byte length.
 - Map is **order-preserving** (insertion order), so `keys`/`print`/JSON
@@ -1239,7 +1247,7 @@ the program does its own reading.
 | `TypeMismatch` | ✓ | An operand/argument's runtime type doesn't fit the operation |
 | `DivisionByZero` | ✓ | `/` or `%` by zero |
 | `Overflow` | ✓ | Int arithmetic overflow, or `int(float)` out of `i64` range |
-| `IndexOutOfBounds` | ✓ | Array/string index or slice bound out of range |
+| `IndexOutOfBounds` | ✓ | Array/list/string index or slice bound out of range |
 | `ByteOutOfRange` | ✓ | A `write(...)` buffer element, or `chr(...)`'s argument, isn't an int in `0..255` |
 | `StreamReadFailed` / `StreamWriteFailed` | ✓ | Underlying I/O error on `read`/`write` |
 | `FileOpenFailed` | ✓ | `open` couldn't open the path (missing, no permission, ...) |

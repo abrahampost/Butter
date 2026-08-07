@@ -72,8 +72,8 @@ pub const RuntimeError = error{
     /// `remove(path)` found something at `path` but couldn't delete it (no
     /// permission, a non-empty directory, an I/O error). `path` simply not
     /// existing is NOT this — `remove` reports that by evaluating to
-    /// `false` instead (mirroring `map_delete`'s "absent is a no-op, not an
-    /// error" split).
+    /// `false` instead (mirroring `delete`'s map case's "absent is a no-op,
+    /// not an error" split).
     RemoveFailed,
     /// `rename(from, to)` found `from` but couldn't rename it (no
     /// permission, `to`'s parent doesn't exist, a cross-device move, an I/O
@@ -929,7 +929,7 @@ pub const Vm = struct {
     /// `remove(path)` (ISA.bnf section 16) — deletes the file or empty
     /// directory at `path`. `path` simply not being there is reported by
     /// evaluating to `false`, not an error (the same "absent is a no-op"
-    /// split `map_delete` gives a map key); any other failure — no
+    /// split `delete`'s map case gives a map key); any other failure — no
     /// permission, a non-empty directory, an I/O error — is
     /// `RuntimeError.RemoveFailed`.
     fn removePath(self: *Vm, host: Host, path: []const u8) RuntimeError!bool {
@@ -1797,14 +1797,28 @@ pub const Vm = struct {
                 ex.ip += 1;
                 continue :sw instr.op;
             },
-            .map_delete => {
+            // Dispatches on the container's runtime type, same as LEN_VALUE:
+            // map removes key_or_index if present, pushing whether it was;
+            // list removes and pushes the element at that index (ordered —
+            // later elements shift down), IndexOutOfBounds if out of range.
+            .delete_value => {
                 const key_val = try self.pop();
                 defer key_val.decref(self.allocator);
                 const container = try self.pop();
                 defer container.decref(self.allocator);
-                if (container != .object or container.object.payload != .map) return RuntimeError.TypeMismatch;
-                const key = key_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
-                try self.push(.{ .boolean = container.object.mapDelete(self.allocator, key) });
+                if (container != .object) return RuntimeError.TypeMismatch;
+                switch (container.object.payload) {
+                    .map => {
+                        const key = key_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
+                        try self.push(.{ .boolean = container.object.mapDelete(self.allocator, key) });
+                    },
+                    .list => |*list| {
+                        if (key_val != .int) return RuntimeError.TypeMismatch;
+                        if (key_val.int < 0 or key_val.int >= list.items.len) return RuntimeError.IndexOutOfBounds;
+                        try self.push(list.orderedRemove(@intCast(key_val.int)));
+                    },
+                    .string, .record => return RuntimeError.TypeMismatch,
+                }
                 instr = ex.chunk.code.items[ex.ip];
                 ex.ip += 1;
                 continue :sw instr.op;
@@ -4418,7 +4432,7 @@ test "map_has reports presence without erroring on a missing key" {
     try std.testing.expectEqualStrings("true\nfalse\n", buf[0..len]);
 }
 
-test "map_delete removes an entry once, then reports it's already gone" {
+test "delete_value on a map removes an entry once, then reports it's already gone" {
     const allocator = std.testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(allocator);
@@ -4431,18 +4445,89 @@ test "map_delete removes an entry once, then reports it's already gone" {
 
     _ = try chunk.emitWithOperand(allocator, .load_local, 0);
     _ = try chunk.emitWithOperand(allocator, .push_const, name);
-    _ = try chunk.emit(allocator, .map_delete);
+    _ = try chunk.emit(allocator, .delete_value);
     _ = try chunk.emit(allocator, .print); // true
 
     _ = try chunk.emitWithOperand(allocator, .load_local, 0);
     _ = try chunk.emitWithOperand(allocator, .push_const, name);
-    _ = try chunk.emit(allocator, .map_delete);
+    _ = try chunk.emit(allocator, .delete_value);
     _ = try chunk.emit(allocator, .print); // false
     _ = try chunk.emit(allocator, .halt);
 
     var buf: [64]u8 = undefined;
     const len = try runSource(&chunk, &buf);
     try std.testing.expectEqualStrings("true\nfalse\n", buf[0..len]);
+}
+
+test "delete_value on a list removes and returns the element at an index, shifting the rest down" {
+    const allocator = std.testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(allocator);
+
+    const ten = try chunk.addConstant(allocator, .{ .int = 10 });
+    const twenty = try chunk.addConstant(allocator, .{ .int = 20 });
+    const thirty = try chunk.addConstant(allocator, .{ .int = 30 });
+    _ = try chunk.emitWithOperand(allocator, .push_const, ten);
+    _ = try chunk.emitWithOperand(allocator, .push_const, twenty);
+    _ = try chunk.emitWithOperand(allocator, .push_const, thirty);
+    _ = try chunk.emitWithOperand(allocator, .make_list, 3); // slot 0 = [10, 20, 30]
+
+    const one_idx = try chunk.addConstant(allocator, .{ .int = 1 });
+    _ = try chunk.emitWithOperand(allocator, .load_local, 0);
+    _ = try chunk.emitWithOperand(allocator, .push_const, one_idx);
+    _ = try chunk.emit(allocator, .delete_value);
+    _ = try chunk.emit(allocator, .print); // 20 (the removed element)
+
+    const zero_idx = try chunk.addConstant(allocator, .{ .int = 0 });
+    _ = try chunk.emitWithOperand(allocator, .load_local, 0);
+    _ = try chunk.emitWithOperand(allocator, .push_const, zero_idx);
+    _ = try chunk.emit(allocator, .index_get);
+    _ = try chunk.emit(allocator, .print); // 10 (unchanged)
+
+    _ = try chunk.emitWithOperand(allocator, .load_local, 0);
+    _ = try chunk.emitWithOperand(allocator, .push_const, one_idx);
+    _ = try chunk.emit(allocator, .index_get);
+    _ = try chunk.emit(allocator, .print); // 30 (shifted down from index 2)
+
+    _ = try chunk.emitWithOperand(allocator, .load_local, 0);
+    _ = try chunk.emit(allocator, .len_value);
+    _ = try chunk.emit(allocator, .print); // 2
+    _ = try chunk.emit(allocator, .halt);
+
+    var buf: [64]u8 = undefined;
+    const len = try runSource(&chunk, &buf);
+    try std.testing.expectEqualStrings("20\n10\n30\n2\n", buf[0..len]);
+}
+
+test "delete_value on a list out of bounds is IndexOutOfBounds" {
+    const allocator = std.testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(allocator);
+
+    _ = try chunk.emitWithOperand(allocator, .make_list, 0); // slot 0 = []
+
+    const zero_idx = try chunk.addConstant(allocator, .{ .int = 0 });
+    _ = try chunk.emitWithOperand(allocator, .load_local, 0);
+    _ = try chunk.emitWithOperand(allocator, .push_const, zero_idx);
+    _ = try chunk.emit(allocator, .delete_value);
+    _ = try chunk.emit(allocator, .halt);
+
+    try expectRuntimeError(&chunk, RuntimeError.IndexOutOfBounds);
+}
+
+test "delete_value on a non-map/list is TypeMismatch" {
+    const allocator = std.testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(allocator);
+
+    const one = try chunk.addConstant(allocator, .{ .int = 1 });
+    _ = try chunk.emitWithOperand(allocator, .push_const, one);
+    const zero_idx = try chunk.addConstant(allocator, .{ .int = 0 });
+    _ = try chunk.emitWithOperand(allocator, .push_const, zero_idx);
+    _ = try chunk.emit(allocator, .delete_value);
+    _ = try chunk.emit(allocator, .halt);
+
+    try expectRuntimeError(&chunk, RuntimeError.TypeMismatch);
 }
 
 test "map_keys preserves insertion order" {
