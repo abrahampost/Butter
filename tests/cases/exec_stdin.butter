@@ -1,0 +1,20 @@
+# exec(command, args, input) (GRAMMAR.bnf design note 3x, ISA.bnf
+# section 17) — pipes `input` bytes into a real child process's stdin and
+# captures what it echoes back, proving the round trip actually happens
+# rather than only that the third argument type-checks.
+#
+# The actual command is host-OS-specific (there is no single program every
+# platform has that echoes stdin verbatim), so tests/integration_test.zig
+# supplies it via `args` instead of hardcoding one here, the same reason
+# the plain `exec` case does. This source only ever sees `args[0]` (the
+# command) and the rest (its own arguments), so it stays portable
+# regardless of what actually echoes "hello from stdin" back.
+
+list cmd_args := []
+for i in 1..len(args) {
+    push(cmd_args, args[i])
+}
+
+map result := exec(args[0], cmd_args, "hello from stdin")
+print result["stdout"]
+print result["exit_code"]

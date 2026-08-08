@@ -994,20 +994,33 @@ pub const Vm = struct {
         return true;
     }
 
-    /// `exec(command, args)` (ISA.bnf section 17) — spawns `command` with
-    /// `args` as its own argv[1..], waits for it to exit, and returns a
-    /// fresh `map` with three keys, always present: "stdout"/"stderr"
-    /// (captured output, adopted not copied — see `mapSetOwnedString`) and
-    /// "exit_code" (an `int` in 0..255).
+    /// `exec(command, args)` / `exec(command, args, input)` (ISA.bnf
+    /// section 17) — spawns `command` with `args` as its own argv[1..],
+    /// writes `input` to its stdin then closes it, waits for it to exit,
+    /// and returns a fresh `map` with three keys, always present:
+    /// "stdout"/"stderr" (captured output, adopted not copied — see
+    /// `mapSetOwnedString`) and "exit_code" (an `int` in 0..255).
     ///
     /// CURRENT DIRECTORY is `process.dir`, mirroring `openFile`'s `fs.dir`
     /// — pass the same `dir` to both `Host.fs` and `Host.process` if `exec`
     /// and `open`/`exists`/... should agree on "here". ENVIRONMENT is NOT
     /// `Host.env` (that only governs `getenv`/`hasenv` inside this Butter
     /// program) — the child inherits the real OS process's own environment
-    /// (`environ_map = null`). Standard input is always empty
-    /// (`.stdin = .ignore`) — no way to pipe bytes into a spawned child yet.
-    fn execProcess(self: *Vm, host: Host, command: []const u8, args: []const Value) (RuntimeError || std.mem.Allocator.Error)!Value {
+    /// (`environ_map = null`).
+    ///
+    /// Unlike `std.process.run` (which this used to delegate to wholesale),
+    /// this spawns with `.stdin = .pipe` and writes `input` BEFORE reading
+    /// any output — still a synchronous, wait-for-exit call, not streaming:
+    /// a child that produces substantial output before it finishes reading
+    /// stdin can still deadlock the same way any naive parent-child pipe
+    /// handling can (fixing that fully needs the streaming rewrite the
+    /// design note's own TODO entry defers to a future pass). A child that
+    /// exits — or simply never reads stdin — before `input` is fully
+    /// written closes its read end first, turning the rest of the write
+    /// into a broken pipe; `exec` only promises the bytes were OFFERED, not
+    /// that the child read them all, so that failure is swallowed rather
+    /// than surfaced as a `RuntimeError`.
+    fn execProcess(self: *Vm, host: Host, command: []const u8, args: []const Value, input: []const u8) (RuntimeError || std.mem.Allocator.Error)!Value {
         const process = host.process orelse return self.failFile(RuntimeError.ProcessesUnavailable, "exec", command, "this program was run without permission to spawn processes");
 
         var argv: std.ArrayList([]const u8) = .empty;
@@ -1018,16 +1031,37 @@ pub const Vm = struct {
             try argv.append(self.allocator, bytes);
         }
 
-        const result = std.process.run(self.allocator, process.io, .{
+        var child = std.process.spawn(process.io, .{
             .argv = argv.items,
             .cwd = .{ .dir = process.dir },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
         }) catch |err| return self.failFile(RuntimeError.ProcessSpawnFailed, "exec", command, @errorName(err));
+        defer child.kill(process.io);
 
-        const exit_code: i64 = switch (result.term) {
+        child.stdin.?.writeStreamingAll(process.io, input) catch {};
+        child.stdin.?.close(process.io);
+        child.stdin = null;
+
+        var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+        var multi_reader: std.Io.File.MultiReader = undefined;
+        multi_reader.init(self.allocator, process.io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer multi_reader.deinit();
+
+        multi_reader.fillRemaining(.none) catch |err| return self.failFile(RuntimeError.ProcessSpawnFailed, "exec", command, @errorName(err));
+        multi_reader.checkAnyError() catch |err| return self.failFile(RuntimeError.ProcessSpawnFailed, "exec", command, @errorName(err));
+
+        const term = child.wait(process.io) catch |err| return self.failFile(RuntimeError.ProcessSpawnFailed, "exec", command, @errorName(err));
+
+        const stdout_slice = try multi_reader.toOwnedSlice(0);
+        const stderr_slice = try multi_reader.toOwnedSlice(1);
+
+        const exit_code: i64 = switch (term) {
             .exited => |code| code,
             .signal, .stopped, .unknown => {
-                self.allocator.free(result.stdout);
-                self.allocator.free(result.stderr);
+                self.allocator.free(stdout_slice);
+                self.allocator.free(stderr_slice);
                 return self.failFile(RuntimeError.ProcessTerminatedAbnormally, "exec", command, "the process did not exit normally");
             },
         };
@@ -1036,8 +1070,8 @@ pub const Vm = struct {
         const value = Value{ .object = obj };
         errdefer value.decref(self.allocator);
 
-        try self.mapSetOwnedString(obj, "stdout", result.stdout);
-        try self.mapSetOwnedString(obj, "stderr", result.stderr);
+        try self.mapSetOwnedString(obj, "stdout", stdout_slice);
+        try self.mapSetOwnedString(obj, "stderr", stderr_slice);
         try obj.mapSet(self.allocator, "exit_code", .{ .int = exit_code });
 
         return value;
@@ -2135,13 +2169,16 @@ pub const Vm = struct {
             // ---- Subprocess execution (ISA.bnf section 17) ----
 
             .exec => {
+                const input_val = try self.pop();
+                defer input_val.decref(self.allocator);
                 const args_val = try self.pop();
                 defer args_val.decref(self.allocator);
                 const command_val = try self.pop();
                 defer command_val.decref(self.allocator);
                 if (args_val != .object or args_val.object.payload != .list) return RuntimeError.TypeMismatch;
                 const command = command_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
-                try self.push(try self.execProcess(host, command, args_val.object.payload.list.items));
+                const input = input_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
+                try self.push(try self.execProcess(host, command, args_val.object.payload.list.items, input));
             },
 
             // ---- Time and randomness (ISA.bnf section 18) ----
@@ -3818,6 +3855,16 @@ fn emitExecArgs(chunk: *Chunk, allocator: std.mem.Allocator, arg_values: []const
     _ = try chunk.emitWithOperand(allocator, .make_list, @intCast(arg_values.len));
 }
 
+/// Pushes the third (`input`) operand EXEC always pops now, regardless of
+/// whether a given test cares about it — every raw-bytecode test below
+/// pushes exactly three values before `.exec`, `input` last since it's
+/// popped first (`Vm.pop`'s usual convention, ISA.bnf section 14's
+/// addendum).
+fn emitExecInput(chunk: *Chunk, allocator: std.mem.Allocator, input: []const u8) !void {
+    const idx = try chunk.addConstant(allocator, try Value.newString(allocator, input));
+    _ = try chunk.emitWithOperand(allocator, .push_const, idx);
+}
+
 test "exec without process access is ProcessesUnavailable" {
     const allocator = std.testing.allocator;
     var chunk: Chunk = .{};
@@ -3826,6 +3873,7 @@ test "exec without process access is ProcessesUnavailable" {
     const command = try chunk.addConstant(allocator, try Value.newString(allocator, "anything"));
     _ = try chunk.emitWithOperand(allocator, .push_const, command);
     try emitExecArgs(&chunk, allocator, &.{});
+    try emitExecInput(&chunk, allocator, "");
     _ = try chunk.emit(allocator, .exec);
     _ = try chunk.emit(allocator, .halt);
 
@@ -3840,6 +3888,7 @@ test "exec with a non-string command is a type mismatch" {
     const not_a_command = try chunk.addConstant(allocator, .{ .int = 7 });
     _ = try chunk.emitWithOperand(allocator, .push_const, not_a_command);
     try emitExecArgs(&chunk, allocator, &.{});
+    try emitExecInput(&chunk, allocator, "");
     _ = try chunk.emit(allocator, .exec);
     _ = try chunk.emit(allocator, .halt);
 
@@ -3855,17 +3904,35 @@ test "exec with a non-list args operand is a type mismatch" {
     _ = try chunk.emitWithOperand(allocator, .push_const, command);
     const not_a_list = try chunk.addConstant(allocator, .{ .int = 7 });
     _ = try chunk.emitWithOperand(allocator, .push_const, not_a_list);
+    try emitExecInput(&chunk, allocator, "");
     _ = try chunk.emit(allocator, .exec);
     _ = try chunk.emit(allocator, .halt);
 
     try expectRuntimeError(&chunk, RuntimeError.TypeMismatch);
 }
 
-test "exec checks the args operand's shape before the process capability gate" {
+test "exec with a non-string input operand is a type mismatch" {
+    const allocator = std.testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(allocator);
+
+    const command = try chunk.addConstant(allocator, try Value.newString(allocator, "anything"));
+    _ = try chunk.emitWithOperand(allocator, .push_const, command);
+    try emitExecArgs(&chunk, allocator, &.{});
+    const not_a_string = try chunk.addConstant(allocator, .{ .int = 7 });
+    _ = try chunk.emitWithOperand(allocator, .push_const, not_a_string);
+    _ = try chunk.emit(allocator, .exec);
+    _ = try chunk.emit(allocator, .halt);
+
+    try expectRuntimeError(&chunk, RuntimeError.TypeMismatch);
+}
+
+test "exec checks every operand's shape before the process capability gate" {
     // Mirrors `path_exists`/`list_dir`/`path_remove`'s own ordering: an
     // operand-shape TypeMismatch fires even with no `Host.process` granted,
-    // since the EXEC handler checks both operands' shapes itself before
-    // ever calling into `execProcess` (where the capability gate lives).
+    // since the EXEC handler checks all three operands' shapes itself
+    // before ever calling into `execProcess` (where the capability gate
+    // lives) — args first, then command, then input (ISA.bnf section 17).
     const allocator = std.testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(allocator);
@@ -3874,6 +3941,8 @@ test "exec checks the args operand's shape before the process capability gate" {
     _ = try chunk.emitWithOperand(allocator, .push_const, not_a_command);
     const not_a_list = try chunk.addConstant(allocator, .{ .int = 7 });
     _ = try chunk.emitWithOperand(allocator, .push_const, not_a_list);
+    const not_a_string = try chunk.addConstant(allocator, .{ .int = 7 });
+    _ = try chunk.emitWithOperand(allocator, .push_const, not_a_string);
     _ = try chunk.emit(allocator, .exec);
     _ = try chunk.emit(allocator, .halt);
 

@@ -1704,19 +1704,24 @@ pub const Parser = struct {
     }
 
     /// <exec-expr> ::= 'exec' '(' <expression> ',' <expression> ')'
+    ///                | 'exec' '(' <expression> ',' <expression> ',' <expression> ')'
     ///
     /// Like `getenv`/`exists`/`rename`, `exec` is a keyword in expression
     /// position ONLY — nothing dispatches on it before expression parsing
     /// begins — so a bare `exec("true", [])` is a legal (if pointless)
-    /// <expr-stmt> too.
+    /// <expr-stmt> too. The third `input` operand is optional, distinguished
+    /// purely by whether a `,` follows `args` before the closing `)` — the
+    /// same arity-driven-by-argument-count approach `randomExpr` uses for
+    /// `random()` vs `random(start, end)`.
     fn execExpr(self: *Parser) Error!*ast.Expr {
         _ = self.advance(); // 'exec'
         _ = try self.expect(.lparen, "expected '(' after 'exec'");
         const command = try self.expression();
         _ = try self.expect(.comma, "expected ',' after the command");
         const args = try self.expression();
+        const input: ?*ast.Expr = if (self.match(.comma)) try self.expression() else null;
         _ = try self.expect(.rparen, "expected ')' after the argument list");
-        return self.createExpr(.{ .exec = .{ .command = command, .args = args } });
+        return self.createExpr(.{ .exec = .{ .command = command, .args = args, .input = input } });
     }
 
     /// <now-expr> ::= 'now' '(' ')'
@@ -2424,6 +2429,11 @@ test "parses exec(...) as an expression" {
     try expectExprSexpr("exec(\"true\", [])", "(exec \"true\" (array))");
     try expectExprSexpr("exec(cmd, argv)", "(exec cmd argv)");
     try expectExprSexpr("exec(\"echo\", [\"hi\"])", "(exec \"echo\" (array \"hi\"))");
+}
+
+test "parses exec(command, args, input) with the optional third operand" {
+    try expectExprSexpr("exec(\"cat\", [], \"hello\")", "(exec \"cat\" (array) \"hello\")");
+    try expectExprSexpr("exec(cmd, argv, stdin_bytes)", "(exec cmd argv stdin_bytes)");
 }
 
 test "exec(x, y) CAN stand alone as a top-level statement, unlike int(x)" {

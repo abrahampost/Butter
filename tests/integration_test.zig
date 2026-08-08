@@ -419,6 +419,25 @@ test "exec: spawns a real process and captures stdout/stderr/exit_code" {
     try expectCaseOutputWithProcess("exec", args);
 }
 
+test "exec_stdin: pipes bytes into the child's stdin and they round-trip via stdout" {
+    // `cat` on POSIX and `[Console]::In.ReadToEnd()` on Windows both read
+    // all of stdin and write it straight back out, unmodified and with no
+    // extra trailing newline, chosen for the same reason the plain `exec`
+    // test above picks its own per-platform command — see this file's
+    // `exec` test and `expectCaseOutputWithProcess`'s own comment.
+    const args: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "[Console]::Out.Write([Console]::In.ReadToEnd())",
+        }
+    else
+        &.{ "/bin/sh", "-c", "cat" };
+
+    try expectCaseOutputWithProcess("exec_stdin", args);
+}
+
 // ---- exit_code: a grep-style tool built on `args` + `exit` ------------
 //
 // Same case source (tests/cases/exit_code.butter) run three ways — found,

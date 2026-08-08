@@ -2050,6 +2050,14 @@ pub const Compiler = struct {
             .exec => |x| {
                 try self.compileExpr(x.command);
                 try self.compileExpr(x.args);
+                if (x.input) |input| {
+                    try self.compileExpr(input);
+                } else {
+                    // Omitted third argument compiles exactly as if `""`
+                    // had been written — empty stdin, matching the
+                    // two-argument form's pre-existing behavior.
+                    try self.compileLiteral(.{ .string = "" });
+                }
                 _ = try self.chunk.emit(self.allocator, .exec);
             },
             .time_now => _ = try self.chunk.emit(self.allocator, .now),
@@ -5213,6 +5221,23 @@ test "exec(...) with a non-string element in args is TypeMismatch, even once pro
         \\list bad_args := [1]
         \\exec("anything", bad_args)
     , tmp.dir, &out_buf, &err_buf));
+}
+
+test "exec(...) with a non-string input is TypeMismatch, even once process access is granted" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var out_buf: [64]u8 = undefined;
+    var err_buf: [64]u8 = undefined;
+    try std.testing.expectError(vm_mod.RuntimeError.TypeMismatch, runProgramWithProcess(allocator,
+        \\exec("anything", [], 7)
+    , tmp.dir, &out_buf, &err_buf));
+}
+
+test "exec(command, args) with the third argument omitted still parses and type-checks like the three-argument form" {
+    const allocator = std.testing.allocator;
+    try expectCompileError(allocator, "int n := exec(\"a\", [])\n", SemanticError.TypeMismatch);
+    try expectCompileError(allocator, "int n := exec(\"a\", [], \"\")\n", SemanticError.TypeMismatch);
 }
 
 test "exec(...) on a program that doesn't exist is ProcessSpawnFailed, not a crash" {

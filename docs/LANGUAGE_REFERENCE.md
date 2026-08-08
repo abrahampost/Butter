@@ -1025,29 +1025,40 @@ None of the five recurses into directory contents on your behalf.
 map result := exec("echo", ["hello", "world"])
 print result["stdout"]        # captured output, gathered only after the child exits
 print result["exit_code"]       # int
+
+map echoed := exec("cat", [], "piped in as stdin")
+print echoed["stdout"]        # "piped in as stdin"
 ```
 
-- `exec(command, args) -> map`: spawns `command` (string) with `args`
-  (a `list` of strings) as its own `argv[1..]`, **waits for exit**, and
-  returns a fresh map with exactly three keys, always all present:
-  `"stdout"`, `"stderr"` (captured output, as strings), `"exit_code"`
-  (an `int`).
+- `exec(command, args) -> map` / `exec(command, args, input) -> map`:
+  spawns `command` (string) with `args` (a `list` of strings) as its own
+  `argv[1..]`, writes `input` (a string; empty if omitted) to the
+  child's stdin then closes it, **waits for exit**, and returns a fresh
+  map with exactly three keys, always all present: `"stdout"`,
+  `"stderr"` (captured output, as strings), `"exit_code"` (an `int`).
 - Own capability gate (`Host.process`, separate from `Host.fs`) — a
   spawned process is unbounded by whatever directory-scoping the
   embedder gave `Host.fs`. No gate → `RuntimeError.ProcessesUnavailable`.
-- `command`/`args` checked at **runtime**: non-string `command`,
-  non-`list` `args`, or a non-string element within `args` →
-  `TypeMismatch`. Couldn't start at all → `ProcessSpawnFailed`. Exited
-  abnormally (signal, stopped, ...) → `ProcessTerminatedAbnormally`
-  (no sane `exit_code` to report).
+- `command`/`args`/`input` checked at **runtime**: non-string `command`,
+  non-`list` `args`, a non-string element within `args`, or a
+  non-string `input` → `TypeMismatch`. Couldn't start at all →
+  `ProcessSpawnFailed`. Exited abnormally (signal, stopped, ...) →
+  `ProcessTerminatedAbnormally` (no sane `exit_code` to report).
 - Child's **working directory** matches wherever a relative
   `open`/`exists` path resolves. Child's **environment** is the real OS
   process environment (**not** `Host.env`/sandboxed by `getenv`) — a
   program cannot use `getenv`'s sandbox to control what a spawned child
   itself sees.
-- **No way to pipe bytes into a spawned child** (its stdin is always
-  empty) and **no incremental/streaming output** — `stdout`/`stderr` are
-  the full captured output, gathered only after the child exits.
+- `input` is piped to the child, but the write and the read are still
+  **sequential, not concurrent** — `input` is written in full before
+  `stdout`/`stderr` are read at all, so a child that produces enough
+  output to fill its own OS pipe buffers before it's done reading
+  `input` can still deadlock. A child that exits (or never reads stdin)
+  before `input` is fully written just truncates it silently — a broken
+  pipe, not a catchable error, since `exec` only promises the bytes were
+  offered, not that the child read them all.
+- **No incremental/streaming output** — `stdout`/`stderr` are still the
+  full captured output, gathered only after the child exits.
 
 ---
 

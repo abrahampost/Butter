@@ -268,11 +268,12 @@ pub const Expr = union(enum) {
     /// NOT recursive: a missing parent, or `path` existing as a
     /// non-directory, is `RuntimeError.MkdirFailed`, not silently handled.
     path_mkdir: *Expr,
-    /// `exec(command, args)` (design note 3x) — spawns `command` with
-    /// `args` (a `list` of strings) as argv[1..], waits for exit,
-    /// evaluates to a `map` with `"stdout"`/`"stderr"`/`"exit_code"`. Both
-    /// operands are arbitrary expressions, so a computed command/argument
-    /// list works.
+    /// `exec(command, args)` / `exec(command, args, input)` (design note
+    /// 3x) — spawns `command` with `args` (a `list` of strings) as
+    /// argv[1..], writes `input` (a `string`, empty if omitted) to its
+    /// stdin, waits for exit, evaluates to a `map` with
+    /// `"stdout"`/`"stderr"`/`"exit_code"`. All operands are arbitrary
+    /// expressions, so a computed command/argument list/input works.
     exec: Exec,
     /// `now()` (design note 3y) — wall-clock time as a `float` of seconds
     /// since the Unix epoch, sub-second precision. Reads live `Host` state
@@ -477,13 +478,19 @@ pub const Expr = union(enum) {
         to: *Expr,
     };
 
-    /// `exec(command, args)`'s two operands — `command` a general expression
-    /// that must be string-shaped at runtime, `args` one that must be
-    /// list-shaped (of strings), same "checked at runtime, not here" stance
-    /// `open`'s path and `getenv`'s name take.
+    /// `exec(command, args)` / `exec(command, args, input)`'s operands —
+    /// `command` a general expression that must be string-shaped at
+    /// runtime, `args` one that must be list-shaped (of strings), same
+    /// "checked at runtime, not here" stance `open`'s path and `getenv`'s
+    /// name take. `input`, bytes written to the child's stdin before its
+    /// output is read, is optional — `null` when the source omits the
+    /// third argument, in which case `compiler.zig` compiles it as if `""`
+    /// had been written (empty stdin, matching the two-argument form's
+    /// pre-existing behavior exactly).
     pub const Exec = struct {
         command: *Expr,
         args: *Expr,
+        input: ?*Expr = null,
     };
 
     /// `random(start, end)`'s two operands — both arbitrary expressions,
@@ -943,6 +950,10 @@ pub fn printExpr(writer: *std.Io.Writer, expr: *const Expr) std.Io.Writer.Error!
             try printExpr(writer, x.command);
             try writer.writeAll(" ");
             try printExpr(writer, x.args);
+            if (x.input) |input| {
+                try writer.writeAll(" ");
+                try printExpr(writer, input);
+            }
             try writer.writeAll(")");
         },
         .time_now => try writer.writeAll("(now)"),

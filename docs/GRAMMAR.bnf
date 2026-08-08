@@ -378,8 +378,12 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
 <mkdir-expr>        ::= 'mkdir' '(' <expression> ')'
 
 (* Subprocess execution (design note 3x). Like getenv/exists/rename, 'exec'
-   is not also a <type> keyword, so a bare <expr-stmt> use is legal too. *)
+   is not also a <type> keyword, so a bare <expr-stmt> use is legal too. The
+   third 'input' operand is optional, distinguished purely by argument
+   count exactly the way <random-expr>'s two forms are (parser.zig's
+   `execExpr`). *)
 <exec-expr>         ::= 'exec' '(' <expression> ',' <expression> ')'
+                       | 'exec' '(' <expression> ',' <expression> ',' <expression> ')'
 
 (* Time, clock, and randomness (design note 3y). Neither 'now' nor 'random'
    is a <type> keyword, so a bare <expr-stmt> use of either is legal too.
@@ -905,8 +909,11 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
      argument is a runtime `RuntimeError.TypeMismatch`. *)
 
 (* --- Subprocess execution (design note 3x) ---
-   - `exec(command, args)` spawns `command` as a child process with `args` —
-     a `list` of `string`s — as its own argv[1..], waits for it to exit, and
+   - `exec(command, args)` / `exec(command, args, input)` spawns `command`
+     as a child process with `args` — a `list` of `string`s — as its own
+     argv[1..], writes `input` (a `string`; empty if the third argument is
+     omitted, matching the two-argument form's original behavior exactly)
+     to the child's stdin then closes it, waits for it to exit, and
      evaluates to a fresh `map` with three keys, always all present:
      `"stdout"`/`"stderr"` (the child's captured output, as `string`s) and
      `"exit_code"` (an `int`). This is the first builtin with side effects
@@ -916,11 +923,11 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
      OWN capability gate (`Host.process`, ISA.bnf section 17) rather than
      reusing `Host.fs`'s the way `exists`/`listDir`/`remove`/`rename` do:
      `RuntimeError.ProcessesUnavailable` with no `Host.process` at all,
-     mirroring `FilesUnavailable`'s shape exactly. `command`/`args` are both
-     arbitrary expressions, not literals (matching `rename`'s two operands),
-     checked at RUNTIME, not compile time: a non-`string` `command`, a
-     non-`list` `args`, or a non-`string` element within `args` is
-     `RuntimeError.TypeMismatch`.
+     mirroring `FilesUnavailable`'s shape exactly. `command`/`args`/`input`
+     are all arbitrary expressions, not literals (matching `rename`'s two
+     operands), checked at RUNTIME, not compile time: a non-`string`
+     `command`, a non-`list` `args`, a non-`string` element within `args`,
+     or a non-`string` `input` is `RuntimeError.TypeMismatch`.
    - `command` couldn't even be started (no such program, no permission, ...)
      is `RuntimeError.ProcessSpawnFailed`. A child that ran but didn't exit
      NORMALLY (killed by a signal, stopped, ...) is
@@ -937,12 +944,20 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
      environment, the same way any ordinary shelled-out command would (a
      program cannot use `Host.env` to sandbox what a child process sees, only
      what its own `getenv`/`hasenv` calls see).
-   - There is no way, in this pass, to pipe bytes INTO a spawned child (its
-     standard input is always empty) or to stream its output incrementally
-     (`"stdout"`/`"stderr"` are the FULL captured output, gathered only after
-     it exits) — a deliberately minimal scope matching this feature's own
-     TODO entry; a future pass could add an opt-in streaming/interactive
-     form without changing this one. *)
+   - `input` IS PIPED, but the write and the read are still fully
+     sequential (write `input` in full, THEN read `"stdout"`/`"stderr"` to
+     completion) — not concurrent, so a child that produces enough output to
+     fill its stdout/stderr OS pipe buffers before it finishes reading
+     `input` can still deadlock, the same way any naive parent-child pipe
+     implementation can. A child that exits (or never reads stdin at all)
+     before `input` is fully written just closes its read end early,
+     silently truncating what got through — a broken pipe, not a
+     `RuntimeError`, since `exec` only promises the bytes were OFFERED, not
+     that the child consumed all of them. There is still no way, in this
+     pass, to stream `"stdout"`/`"stderr"` incrementally (they are the FULL
+     captured output, gathered only after the child exits) — a future pass
+     could add an opt-in streaming/interactive form without changing this
+     one; both gaps are this feature's own TODO entry, now half-closed. *)
 
 (* --- Time, clock, and randomness (design note 3y) ---
    - `now()` evaluates to the current wall-clock time as a fresh `float` of

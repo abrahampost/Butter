@@ -273,6 +273,7 @@ fn optimizeExpr(allocator: std.mem.Allocator, expr: *ast.Expr) std.mem.Allocator
         .exec => |x| {
             try optimizeExpr(allocator, x.command);
             try optimizeExpr(allocator, x.args);
+            if (x.input) |input| try optimizeExpr(allocator, input);
         },
         .random_range => |r| {
             try optimizeExpr(allocator, r.start);

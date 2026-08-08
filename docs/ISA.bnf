@@ -520,15 +520,20 @@
                                                reference — neither has a
                                                JSON representation.
 
-   EXEC                     ( command args -- map )
-                                               pops args (must be a list of
-                                               strings; TypeMismatch
-                                               otherwise), then command (must
-                                               be string-shaped; TypeMismatch
-                                               otherwise); spawns command with
-                                               args as its own argv[1..],
-                                               waits for it to exit, and
-                                               pushes a fresh map with
+   EXEC                     ( command args input -- map )
+                                               pops input (must be
+                                               string-shaped; TypeMismatch
+                                               otherwise), then args (must be
+                                               a list of strings;
+                                               TypeMismatch otherwise), then
+                                               command (must be
+                                               string-shaped; TypeMismatch
+                                               otherwise); spawns command
+                                               with args as its own
+                                               argv[1..], writes input to its
+                                               stdin then closes it, waits
+                                               for it to exit, and pushes a
+                                               fresh map with
                                                "stdout"/"stderr"/"exit_code".
                                                ProcessesUnavailable with no
                                                `Host.process`;
@@ -537,7 +542,9 @@
                                                ProcessTerminatedAbnormally if
                                                it didn't exit normally. Full
                                                detail in section 17. What
-                                               `exec(command, args)`
+                                               `exec(command, args)` (input
+                                               defaults to "") /
+                                               `exec(command, args, input)`
                                                (GRAMMAR.bnf design note 3x)
                                                compiles to.
 
@@ -1724,7 +1731,11 @@
    riding along on `Host.fs` the way section 16's four opcodes deliberately
    do (their own "REUSES Host.fs" note, above, doesn't apply here).
 
-   `Vm.execProcess` (vm.zig) implements EXEC:
+   `Vm.execProcess` (vm.zig) implements EXEC. It USED TO delegate wholesale
+   to `std.process.run` (which hardcodes `stdin = .ignore`, no way to reach
+   it); it now spawns directly so it can also pipe `input` in, mirroring
+   `std.process.run`'s own internals (spawn, `Io.File.MultiReader` over
+   stdout+stderr, `wait`) for everything downstream of that:
 
      1. `host.process orelse` -> `RuntimeError.ProcessesUnavailable`, with a
         `Vm.diagnostic` (operation "exec", path = command, same shape every
@@ -1733,49 +1744,84 @@
         `Value.asStringBytes` — `RuntimeError.TypeMismatch` on the first one
         that isn't string-shaped, checked lazily as each is visited rather
         than in one up-front pass).
-     3. `std.process.run(self.allocator, process.io, .{ .argv = argv, .cwd =
-        .{ .dir = process.dir } })` — spawns the child with its OWN
-        `stdin = .ignore` (there is no way, in this pass, to pipe bytes INTO
-        a spawned child) and `stdout`/`stderr` both piped and fully
-        captured, unlimited, only once the child has actually exited (there
-        is no incremental/streaming form). A spawn failure (no such program,
-        no permission, ...) is `RuntimeError.ProcessSpawnFailed`, diagnosed
-        the same way.
-     4. The child's `std.process.Child.Term`: `.exited => |code|` becomes
-        `"exit_code"` directly (already a `u8`, so always in 0..255 — no
-        separate range check is needed the way EXIT's own operand needs
-        one, since this value came FROM a real process exit, not arbitrary
-        Butter source). Any other `Term` (`.signal`, `.stopped`, `.unknown`
-        — the child was killed, suspended, or terminated some other way
-        that isn't a normal exit) is `RuntimeError.ProcessTerminatedAbnormally`
-        instead: freeing the already-captured stdout/stderr buffers first
-        (`std.process.run` still allocates and returns them even for a
-        non-`.exited` term), since there is no sane `int` to report as
-        `"exit_code"` for a process that never "exited" in the ordinary
-        sense.
-     5. On success, builds a fresh `map` (section 11) with exactly three
-        keys, always all present: `"stdout"`/`"stderr"` — ADOPTING
-        `std.process.run`'s own returned buffers directly as each string
-        Object's owned bytes (`Vm.mapSetOwnedString`) rather than duplicating
-        them the way `Value.newString` does, since nothing else holds a
+     3. `std.process.spawn(process.io, .{ .argv = argv, .cwd = .{ .dir =
+        process.dir }, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe })`.
+        A spawn failure (no such program, no permission, ...) is
+        `RuntimeError.ProcessSpawnFailed`, diagnosed the same way.
+     4. Writes `input` to `child.stdin.?` (`File.writeStreamingAll`), then
+        closes it and nils the field (`child.stdin = null`) so the child
+        sees EOF — the same close-then-null pattern `std.Build.Step.Run`
+        uses for its own stdin-piping. A write failure (most commonly a
+        broken pipe: the child exited, or simply never reads stdin, before
+        `input` was fully written) is swallowed (`catch {}`) rather than
+        surfaced as a `RuntimeError` — `exec` only promises the bytes were
+        OFFERED to the child, not that it read them all. This step runs
+        BEFORE any output is read: still a synchronous, wait-for-exit call,
+        not streaming (a future pass, see below), so a child that fills its
+        stdout/stderr OS pipe buffers before it finishes reading `input`
+        can still deadlock, same as any naive parent-child pipe handling.
+     5. Reads `stdout`/`stderr` to completion via `Io.File.MultiReader`
+        (`multi_reader.fillRemaining(.none)` then `checkAnyError()`) exactly
+        the way `std.process.run` itself does internally — unlimited,
+        gathered only once the child has actually exited (there is still no
+        incremental/streaming form). Any error surfacing here is
+        `RuntimeError.ProcessSpawnFailed`, diagnosed the same way as an
+        outright spawn failure (this VM has no separate error variant for
+        "spawned fine but a later I/O step failed").
+     6. `child.wait(process.io)` for the `std.process.Child.Term`:
+        `.exited => |code|` becomes `"exit_code"` directly (already a `u8`,
+        so always in 0..255 — no separate range check is needed the way
+        EXIT's own operand needs one, since this value came FROM a real
+        process exit, not arbitrary Butter source). Any other `Term`
+        (`.signal`, `.stopped`, `.unknown` — the child was killed,
+        suspended, or terminated some other way that isn't a normal exit)
+        is `RuntimeError.ProcessTerminatedAbnormally` instead: freeing the
+        already-captured stdout/stderr buffers first (`multi_reader`'s
+        `toOwnedSlice` already ran by this point, same as
+        `std.process.run`'s own non-`.exited` handling), since there is no
+        sane `int` to report as `"exit_code"` for a process that never
+        "exited" in the ordinary sense.
+     7. On success, builds a fresh `map` (section 11) with exactly three
+        keys, always all present: `"stdout"`/`"stderr"` — ADOPTING the
+        `multi_reader`'s own owned buffers directly as each string Object's
+        owned bytes (`Vm.mapSetOwnedString`) rather than duplicating them
+        the way `Value.newString` does, since nothing else holds a
         reference to them — and `"exit_code"` (a plain scalar `int`, nothing
         to incref).
 
    THE CHILD'S ENVIRONMENT IS NOT `Host.env` (section 15). `Host.env` only
    governs what THIS Butter program's OWN `getenv`/`hasenv` calls see; EXEC
-   passes `environ_map = null` to `std.process.run`, meaning the spawned
+   passes `environ_map = null` to `std.process.spawn`, meaning the spawned
    child inherits this actual OS process's REAL environment whole, the same
    way any ordinary shelled-out command from any other language would. An
    embedder cannot use `Host.env` to sandbox what a child process itself
    observes — only `Host.process` (present or absent) controls whether one
    can be spawned at all.
 
-   REFCOUNTS. EXEC pops and decrefs both operands (`args` first, since it was
-   pushed last — `Vm.pop`'s usual convention, section 14's addendum); each
-   `args` element is only ever READ (`asStringBytes`), never consumed, since
-   the popped `args` list value (and everything it owns) is decreffed as a
-   whole once `execProcess` returns, success or failure. The pushed result
-   map is a fresh heap Object nobody else holds a reference to, exactly like
+   STDIN IS PIPED, NOT STREAMED. `input` is written to the child's stdin in
+   full and the pipe closed BEFORE any of `"stdout"`/`"stderr"` is read —
+   still one synchronous, wait-for-exit call, exactly like the two-argument
+   form always was, not the beginning of an interactive/streaming form. A
+   child that produces enough output to fill its stdout/stderr OS pipe
+   buffers before it finishes reading `input` can still deadlock (this
+   VM's write-then-read choreography doesn't run them concurrently); a
+   child that exits, or never reads stdin at all, before `input` is fully
+   written simply closes its read end early, turning the rest of the write
+   into a broken pipe that `execProcess` swallows rather than raising as a
+   `RuntimeError` (`exec` promises the bytes were OFFERED, not that the
+   child consumed them all). Genuine streaming — reading the child's own
+   stdout/stderr incrementally rather than only after it exits — remains
+   out of scope for this pass, same as it always was.
+
+   REFCOUNTS. EXEC pops and decrefs all three operands (`input` first, since
+   it was pushed last — `Vm.pop`'s usual convention, section 14's
+   addendum — then `args`, then `command`); each `args` element is only
+   ever READ (`asStringBytes`), never consumed, since the popped `args` list
+   value (and everything it owns) is decreffed as a whole once
+   `execProcess` returns, success or failure. `input`'s bytes are likewise
+   only ever READ (`asStringBytes`, then copied out to the child's stdin
+   pipe) before its own value is decreffed. The pushed result map is a
+   fresh heap Object nobody else holds a reference to, exactly like
    LIST_DIR's own result (section 16).
    ========================================================================== *)
 
