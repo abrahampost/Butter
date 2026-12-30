@@ -534,7 +534,7 @@ export func respondError(int status, string message) -> Response {
 func httpReason(int status) -> string {
     map success := {"200": "OK", "201": "Created", "202": "Accepted", "204": "No Content"}
     map redirect := {"301": "Moved Permanently", "302": "Found", "303": "See Other", "304": "Not Modified", "307": "Temporary Redirect", "308": "Permanent Redirect"}
-    map client := {"400": "Bad Request", "401": "Unauthorized", "403": "Forbidden", "404": "Not Found", "405": "Method Not Allowed", "409": "Conflict", "410": "Gone", "413": "Content Too Large", "415": "Unsupported Media Type", "422": "Unprocessable Content", "429": "Too Many Requests", "431": "Request Header Fields Too Large"}
+    map client := {"400": "Bad Request", "401": "Unauthorized", "403": "Forbidden", "404": "Not Found", "405": "Method Not Allowed", "408": "Request Timeout", "409": "Conflict", "410": "Gone", "413": "Content Too Large", "415": "Unsupported Media Type", "422": "Unprocessable Content", "429": "Too Many Requests", "431": "Request Header Fields Too Large"}
     map server := {"500": "Internal Server Error", "501": "Not Implemented", "502": "Bad Gateway", "503": "Service Unavailable", "504": "Gateway Timeout", "505": "HTTP Version Not Supported"}
     list groups := [success, redirect, client, server]
     int group := status / 100 - 2
@@ -794,4 +794,183 @@ export func (App a) handle(Request req) -> Response {
         req.log.error("handler failed", {"method": req.method, "path": req.rawPath, "error": e.error, "detail": e.message})
     }
     return respondError(500, "internal server error")
+}
+
+# ---- Server -----------------------------------------------------------------
+
+# The next bytes the client sends, or "" once it has closed its side. The
+# connection's own timeout limits one read; `deadline` also stops a client
+# that keeps sending one byte at a time.
+func httpReadSome(int conn, float deadline) -> string {
+    if now() > deadline {
+        throw httpError(408, "the request took too long")
+    }
+    int[256] buf
+    int n := read(conn, buf)
+    list bytes
+    for i in 0..n {
+        push(bytes, chr(buf[i]))
+    }
+    return join(bytes, "")
+}
+
+func httpReadMore(int conn, float deadline) -> string {
+    string more := httpReadSome(conn, deadline)
+    if more == "" {
+        throw httpError(400, "the connection closed before the request ended")
+    }
+    return more
+}
+
+# Fills in `req` from the connection.
+func (App a) receive(int conn, Request req, float deadline) -> bool {
+    string blank := chr(13) + "\n" + chr(13) + "\n"
+    string data := ""
+    try {
+        data := httpReadSome(conn, deadline)
+    } catch e {
+        if e.error != "SocketTimeout" {
+            throw e
+        }
+    }
+    if data == "" {
+        # Browsers open spare connections that they may never use.
+        throw Error{error: "ClientIdle", message: "the client sent nothing", operation: "", path: ""}
+    }
+    int end := indexOf(data, blank)
+    while end < 0 and len(data) <= a.maxHeadBytes {
+        # The blank line may straddle what was already searched.
+        int from := len(data) - 3
+        if from < 0 {
+            from := 0
+        }
+        data := data + httpReadMore(conn, deadline)
+        end := indexOf(data[from..len(data)], blank)
+        if end >= 0 {
+            end := end + from
+        }
+    }
+    if end < 0 or end > a.maxHeadBytes {
+        throw httpError(431, "request headers too large")
+    }
+    req.parseHead(data[0..end])
+
+    int length := req.headers.contentLength
+    if length > a.maxBodyBytes {
+        throw httpError(413, "request body too large")
+    }
+    string first := data[(end + 4)..len(data)]
+    if first == "" and length > 0 and toLower(req.headers.value("expect")) == "100-continue" {
+        write(conn, "HTTP/1.1 100 Continue" + blank)
+    }
+    list pieces := [first]
+    int got := len(first)
+    while got < length {
+        string more := httpReadMore(conn, deadline)
+        push(pieces, more)
+        got := got + len(more)
+    }
+    req.body := join(pieces, "")[0..length]
+    return true
+}
+
+# Closing while a client still sends can destroy the response on its way, so
+# this reads the rest of a body that was refused for its size.
+func httpDiscard(int conn, int length, float deadline) -> bool {
+    int[256] buf
+    int got := 0
+    while got < length and now() < deadline {
+        int n := read(conn, buf)
+        if n == 0 {
+            return false
+        }
+        got := got + n
+    }
+    return true
+}
+
+# Reads one request, answers it, and logs it.
+func (App a) answer(int conn) -> bool {
+    float start := now()
+    float deadline := start + a.deadlineSeconds
+    Request req
+    req.id := httpRequestId()
+    req.log := a.log.with({"request_id": req.id})
+
+    Response res
+    try {
+        a.receive(conn, req, deadline)
+    } catch e {
+        if e.error != "HttpError" {
+            throw e
+        }
+        res := respondError(int(e.operation), e.message)
+    }
+    bool refused := res.status != 0
+    if !refused {
+        res := a.handle(req)
+    }
+
+    int sent := 0
+    write(conn, res.head(req.id))
+    if req.method != "HEAD" and res.hasBody() {
+        sent := write(conn, res.body)
+    }
+    float ms := int((now() - start) * 10000.0) / 10.0
+    req.log.info("request", {"method": req.method, "path": req.rawPath, "status": res.status, "duration_ms": ms, "bytes": sent})
+    if refused and res.status == 413 {
+        try {
+            httpDiscard(conn, req.headers.contentLength, deadline)
+        } catch e {
+            # The client already has its answer, so this is no failure.
+            req.log.debug("stopped discarding", {"error": e.error, "detail": e.message})
+        }
+    }
+    return true
+}
+
+# Waits for one client and serves it. Returns whether it got an answer; a
+# client that misbehaves or goes away is logged, never thrown.
+export func (App a) serveOne(int listener) -> bool {
+    int conn := accept(listener, a.timeoutMs)
+    bool answered := false
+    try {
+        answered := a.answer(conn)
+    } catch e {
+        map detail := {"error": e.error, "detail": e.message}
+        if e.error == "ClientIdle" {
+            a.log.debug("client dropped", detail)
+        } else {
+            a.log.warn("client dropped", detail)
+        }
+    }
+    # Closing sends whatever is still buffered, so this can fail too.
+    try {
+        close conn
+    } catch e {
+        a.log.warn("client dropped", {"error": e.error, "detail": e.message})
+        return false
+    }
+    return answered
+}
+
+# Listens on `port` and serves clients until the program is stopped. Returns
+# only by throwing: when it can't listen, or can no longer accept clients.
+export func (App a) start(int port) -> bool {
+    int listener := listen(a.host, port)
+    a.log.info("listening", {"url": "http://${a.host}:${port}/"})
+    int failures := 0
+    while true {
+        try {
+            a.serveOne(listener)
+            failures := 0
+        } catch e {
+            failures := failures + 1
+            a.log.error("accept failed", {"error": e.error, "detail": e.message})
+            if failures == 10 {
+                throw e
+            }
+        }
+    }
+    return false
 }
