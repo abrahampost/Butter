@@ -453,6 +453,10 @@ test "exec: spawns a real process and captures stdout/stderr/exit_code" {
     try expectCaseOutputWithProcess("exec", args);
 }
 
+test "json_text: parseJson/parseJsonList round-trip, large input and rejected roots" {
+    try expectCaseOutput("json_text");
+}
+
 test "sockets: loopback connections, timeouts, and every socket error" {
     try expectCaseOutputWithNet("sockets");
 }

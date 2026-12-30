@@ -1,0 +1,31 @@
+# parseJson/parseJsonList, from the bundled JSON module.
+import "json.std.butter"
+
+func attempt(string text) -> string {
+    try {
+        return "parsed ${parseJson(text)}"
+    } catch e {
+        return e.error
+    }
+}
+
+map doc := parseJson(" {\"name\": \"Ada\", \"tags\": [1, 2.5, null]}\n")
+print doc["name"]
+print doc["tags"]
+print parseJsonList("[{\"a\": 1}]")
+
+# Larger than an array buffer can be.
+list many
+for i in 0..3000 {
+    push(many, i)
+}
+list back := parseJsonList(stringify(many))
+print len(back)
+print back[2999]
+
+print attempt("{}")
+print attempt("[1]")
+print attempt("")
+print attempt("  ")
+print attempt("{\"a\": }")
+print attempt("{} trailing")
