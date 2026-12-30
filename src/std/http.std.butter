@@ -589,3 +589,209 @@ func (Response r) head(string requestId) -> string {
     string crlf := chr(13) + "\n"
     return join(lines, crlf) + crlf + crlf
 }
+
+# ---- Routing ----------------------------------------------------------------
+
+# Change any of these before calling `start`. `timeoutMs` limits each read and
+# write, and `deadlineSeconds` limits receiving a whole request. `shared` is
+# how handlers reach the app's own values, since a function can't read a
+# top-level variable: every request has the same map as `req.shared`.
+export struct App {
+    string host,
+    int timeoutMs,
+    float deadlineSeconds,
+    int maxHeadBytes,
+    int maxBodyBytes,
+    Logger log,
+    map shared,
+    list middleware,
+    list routes
+}
+
+export func appNew() -> App {
+    App a
+    a.host := "127.0.0.1"
+    a.timeoutMs := 5000
+    a.deadlineSeconds := 10.0
+    a.maxHeadBytes := 8192
+    a.maxBodyBytes := 1048576
+    a.log.level := "info"
+    return a
+}
+
+# The rest of the chain after a middleware function.
+export struct Next {
+    App app,
+    int index
+}
+
+# Whether a route's segment is a `:name` that matches any text.
+func httpIsParam(string segment) -> bool {
+    return startsWith(segment, ":")
+}
+
+func httpRouteError(string message) -> Error {
+    return Error{error: "InvalidRoute", message: message, operation: "", path: ""}
+}
+
+# Adds `handler` for one method and path. A `:name` segment matches any text,
+# which the handler reads from `req.params`. A GET route also answers HEAD.
+export func (App a) route(string method, string path, func(Request) Response handler) -> App {
+    if !httpIsToken(method) or method == "HEAD" {
+        throw httpRouteError("can't add a route for method '${method}'")
+    }
+    if !startsWith(path, "/") {
+        throw httpRouteError("route '${path}' must start with '/'")
+    }
+    # Two routes conflict when only the names of their parameters differ.
+    list segments := split(path, "/")
+    list shape
+    map names
+    for i in 0..len(segments) {
+        if httpIsParam(segments[i]) {
+            if len(segments[i]) == 1 or has(names, segments[i]) {
+                throw httpRouteError("route '${path}' has an unnamed or repeated parameter")
+            }
+            names[segments[i]] := true
+            push(shape, ":")
+        } else {
+            push(shape, segments[i])
+        }
+    }
+    string key := method + " " + join(shape, "/")
+    for i in 0..len(a.routes) {
+        if a.routes[i]["key"] == key {
+            throw httpRouteError("route '${method} ${path}' was already added")
+        }
+    }
+    push(a.routes, {"key": key, "method": method, "segments": segments, "handler": handler})
+    return a
+}
+
+export func (App a) get(string path, func(Request) Response handler) -> App {
+    return a.route("GET", path, handler)
+}
+
+export func (App a) post(string path, func(Request) Response handler) -> App {
+    return a.route("POST", path, handler)
+}
+
+export func (App a) put(string path, func(Request) Response handler) -> App {
+    return a.route("PUT", path, handler)
+}
+
+export func (App a) patch(string path, func(Request) Response handler) -> App {
+    return a.route("PATCH", path, handler)
+}
+
+# Adds a DELETE route; `delete` is a reserved word.
+export func (App a) del(string path, func(Request) Response handler) -> App {
+    return a.route("DELETE", path, handler)
+}
+
+# Adds middleware: a function that calls `next.run(req)` for the response, or
+# returns its own instead. The first one added is the outermost. They run for
+# every request, including one that matches no route.
+export func (App a) use(func(Request, Next) Response middleware) -> App {
+    push(a.middleware, middleware)
+    return a
+}
+
+func httpMatches(list pattern, list segments) -> bool {
+    if len(pattern) != len(segments) {
+        return false
+    }
+    for i in 0..len(pattern) {
+        if httpIsParam(pattern[i]) {
+            if segments[i] == "" {
+                return false
+            }
+        } else if pattern[i] != segments[i] {
+            return false
+        }
+    }
+    return true
+}
+
+# Whether `a` has exact text at the first segment where only one of them does.
+func httpMoreExact(list a, list b) -> bool {
+    for i in 0..len(a) {
+        if httpIsParam(a[i]) != httpIsParam(b[i]) {
+            return httpIsParam(b[i])
+        }
+    }
+    return false
+}
+
+# Runs the handler that best matches the request.
+func (App a) dispatch(Request req) -> Response {
+    # Decoded after splitting, so that an encoded "/" stays inside its segment.
+    list segments := split(req.rawPath, "/")
+    for i in 0..len(segments) {
+        segments[i] := httpDecode(segments[i])
+    }
+    string method := req.method
+    if method == "HEAD" {
+        method := "GET"
+    }
+
+    int best := -1
+    map allowed
+    for i in 0..len(a.routes) {
+        map candidate := a.routes[i]
+        if httpMatches(candidate["segments"], segments) {
+            allowed[candidate["method"]] := true
+            if candidate["method"] == method and (best < 0 or httpMoreExact(candidate["segments"], a.routes[best]["segments"])) {
+                best := i
+            }
+        }
+    }
+    if best < 0 {
+        if len(allowed) == 0 {
+            return respondError(404, "not found")
+        }
+        if has(allowed, "GET") {
+            allowed["HEAD"] := true
+        }
+        Response res := respondError(405, "method not allowed")
+        res.headers.set("Allow", join(keys(allowed), ", "))
+        return res
+    }
+
+    list pattern := a.routes[best]["segments"]
+    for i in 0..len(pattern) {
+        if httpIsParam(pattern[i]) {
+            string name := pattern[i]
+            req.params[name[1..len(name)]] := segments[i]
+        }
+    }
+    func(Request) Response handler := a.routes[best]["handler"]
+    return handler(req)
+}
+
+export func (Next n) run(Request req) -> Response {
+    if n.index < len(n.app.middleware) {
+        func(Request, Next) Response middleware := n.app.middleware[n.index]
+        return middleware(req, Next{app: n.app, index: n.index + 1})
+    }
+    return n.app.dispatch(req)
+}
+
+# The response to `req`. Needs no network, so a test can call it directly.
+# An error that isn't an `httpError` is logged and answered with a plain 500.
+export func (App a) handle(Request req) -> Response {
+    req.shared := a.shared
+    req.log := a.log.with({"request_id": req.id})
+    try {
+        Next first := Next{app: a, index: 0}
+        Response res := first.run(req)
+        res.check()
+        return res
+    } catch e {
+        if e.error == "HttpError" {
+            return respondError(int(e.operation), e.message)
+        }
+        req.log.error("handler failed", {"method": req.method, "path": req.rawPath, "error": e.error, "detail": e.message})
+    }
+    return respondError(500, "internal server error")
+}

@@ -457,6 +457,10 @@ test "http_messages: requests, headers and responses from the bundled HTTP modul
     try expectCaseOutputWithNet("http_messages");
 }
 
+test "http_routes: routing, middleware and errors through handle" {
+    try expectCaseOutputWithNet("http_routes");
+}
+
 test "the HTTP module's logger writes one valid JSON object per line" {
     const allocator = std.testing.allocator;
     const result = try runCapture(allocator,
