@@ -320,7 +320,10 @@
                                                TypeMismatch if it isn't one)
                                                and uses ITS `index` in place
                                                of CALL's compile-time
-                                               #func_index operand, then
+                                               #func_index operand. Its own
+                                               operand is N, TypeMismatch if
+                                               the callee takes another
+                                               number of arguments. Then
                                                proceeds exactly as CALL does
                                                (functions[index]'s own arity/
                                                return_width, read at run time
@@ -504,9 +507,9 @@
                                                convention, not codepoints),
                                                else TypeMismatch.
    JSON_PARSE               ( ref count -- v )  gathers `count` bytes from
-                                               the buffer ref points at
-                                               (reusing WRITE_BYTES's own
-                                               staging area) and parses them
+                                               the buffer ref points at,
+                                               or from a list in its place,
+                                               and parses them
                                                as JSON, pushing whatever the
                                                document's root turns out to
                                                be. JsonParseFailed (with a
@@ -983,7 +986,7 @@
    A BUNDLED STANDARD LIBRARY IS RESOLVED BY NAME, NOT PATH. Before an
    `import` path is resolved against the importing file's directory, it's
    checked against a small table of reserved `.std.butter` names (currently
-   just `"math.std.butter"`, `src/stdlib.zig`) whose source is embedded into
+   math, collections, string, io, json and http; `src/stdlib.zig`) whose source is embedded into
    the `butter` binary at build time via `@embedFile`. A hit resolves to
    that embedded source directly, with no file needing to exist on disk;
    past that lookup it's loaded and compiled exactly like any other module.
@@ -1214,9 +1217,9 @@
        section 11's)
    -------------------------------------------------------------------------- *)
 
-   `json(buffer, count)` adds JSON_PARSE: it gathers `count` bytes via the
-   same `Vm.gatherBytes`/`io_buffer` staging area WRITE_BYTES uses (section
-   9), then `src/json.zig` parses them via `std.json.parseFromSlice` into a
+   `json(buffer, count)` adds JSON_PARSE: it copies `count` bytes out of the
+   array or list into a temporary heap buffer, so a list can be any size,
+   then `src/json.zig` parses them via `std.json.parseFromSlice` into a
    `std.json.Value` tree (a throwaway scratch arena, freed immediately) and
    walks it: a JSON object becomes a map, an array a list, a string a fresh
    string value (`Value.newString`), a number an INT or FLOAT, a boolean
@@ -1226,7 +1229,8 @@
    type isn't knowable until the bytes are read. Malformed input is
    `RuntimeError.JsonParseFailed`, diagnosed via `Vm.diagnostic` with a fixed
    `cause` string (every parse failure collapses to one error before it
-   reaches the VM).
+   reaches the VM). Lists/maps nested more than 128 deep are the same error:
+   building and freeing them recurses on the native stack.
 
    `stringify(value)` adds JSON_STRINGIFY, the reverse: a recursive walk
    over `Value` (INT/FLOAT as JSON numbers, BOOL as true/false, NULL as

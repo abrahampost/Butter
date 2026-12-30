@@ -191,7 +191,8 @@ print dist(p)          # ok — dist is exported
   table of `.std.butter` names *before* touching the filesystem — a hit
   resolves to source embedded in the `butter` binary at build time
   (currently `math.std.butter`, `string.std.butter`,
-  `collections.std.butter`, `io.std.butter` — §26).
+  `collections.std.butter`, `io.std.butter`, `json.std.butter`,
+  `http.std.butter` — §26).
 
 ---
 
@@ -427,9 +428,12 @@ print op(2, 3)                    # -> 6
   to a declared function's own name (not followed by `(`) is a value of
   this type.
 - Every type inside a `func(...)->...` signature (each param, the
-  return) is restricted to a plain scalar: `int`/`float`/`bool`/
-  `string`/`map`/`list` — never a struct/enum name, never a nested
-  function type — so two signatures compare purely structurally.
+  return) is `int`/`float`/`bool`/`string`/`map`/`list` or a
+  struct/enum name — never an array, never a nested function type. Two
+  signatures match when every type in them is the same one.
+- A function read back out of a map/list is unchecked until it's called.
+  Calling something that isn't a function, or one with a different number
+  of parameters, is `RuntimeError.TypeMismatch`.
 - Eligible only if the underlying function *also* has no array-typed
   parameter and no array return type. Referencing an ineligible function
   bare is a compile error (`InvalidFunctionValue`).
@@ -912,10 +916,12 @@ string text := stringify(doc)      # -> properly escaped JSON text, round-trips 
 ```
 
 - `json(buf, count)` parses `count` bytes of an `int` buffer as JSON
-  text, evaluating to whatever the document's root is (number → int or
-  float, bool, null, string, list, or map) — a special form (its result
-  type isn't fixed at compile time), not an ordinary `func`. Malformed
-  input → `RuntimeError.JsonParseFailed`.
+  text. `buf` names an array or a `list` of bytes; only a list can hold
+  more than about 1,000 bytes, since arrays live on the stack. To parse a
+  `string`, use `parseJson` (§26.5). It is a special form, evaluating to
+  whatever the document's root is (number → int or float, bool, null,
+  string, list, or map), so its result type isn't fixed at compile time. Malformed input, or lists/maps nested more than 128
+  deep → `RuntimeError.JsonParseFailed`.
 - `stringify(value)` renders any value as properly-escaped JSON text
   (round-trips through `json(...)`, unlike `print`/interpolation's
   human-readable rendering). A stream, array reference, enum, or
@@ -1231,6 +1237,108 @@ Built on the core language's `open`/`read`/`close`/`chr`/`join` (§14-15,
 | Function | Notes |
 |---|---|
 | `readFile(path) -> string` | The entire contents of the file at `path`, decoded byte-for-byte (§18's "byte, not codepoint" convention) into a `string`. `path` is resolved the same way `open` resolves one — against the **current directory**, not the importing file's own directory. Propagates `open`/`read`'s own errors uncaught (`RuntimeError.FileOpenFailed` if `path` doesn't exist or isn't readable, `RuntimeError.FilesUnavailable` with no filesystem capability granted, §15) — same as calling `open`/`read` directly would. |
+
+### 26.5 `json.std.butter`
+
+| Function | Notes |
+|---|---|
+| `parseJson(text) -> map` | The JSON object in a `string` of any size. |
+| `parseJsonList(text) -> list` | The JSON array in a `string` of any size. |
+
+Both raise `JsonParseFailed` for malformed text, and for a root of the other
+kind. There are two because a function's return type is fixed.
+
+### 26.6 `http.std.butter`
+
+An HTTP/1.1 server with safe defaults, on top of the sockets in §15.1.
+
+```butter
+import "http.std.butter"
+
+func getUser(Request req) -> Response {
+    req.log.info("lookup", {"user": req.params["id"]})
+    return respondJson({"id": req.params["id"], "agent": req.headers.userAgent})
+}
+
+func requireToken(Request req, Next next) -> Response {
+    if req.headers.authorization != "Bearer ${req.shared["token"]}" {
+        return respondError(401, "missing or wrong token")
+    }
+    return next.run(req)
+}
+
+App app := appNew()
+app.shared["token"] := getenv("API_TOKEN")
+app.use(requireToken)
+app.get("/users/:id", getUser)
+app.start(8080)
+```
+
+**`App`** — `appNew()` makes one. Change its fields before `start`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `host` | `"127.0.0.1"` | IP address to listen on; `"0.0.0.0"` accepts other machines |
+| `timeoutMs` | `5000` | Limit for each read and write |
+| `deadlineSeconds` | `10.0` | Limit for receiving a whole request |
+| `maxHeadBytes` | `8192` | Longest request line and headers; more answers 431 |
+| `maxBodyBytes` | `1048576` | Longest body; more answers 413 |
+| `log` | level `"info"` | The app's `Logger` |
+| `shared` | `{}` | The app's own values; every request has it as `req.shared` |
+
+| Method | Notes |
+|---|---|
+| `get` `post` `put` `patch` `del` `(path, handler)` | Add a route. `handler` is a `func(Request) Response`. `del` is DELETE, a reserved word |
+| `route(method, path, handler)` | The same, for any other method |
+| `use(middleware)` | Adds a `func(Request, Next) Response`. The first added is the outermost |
+| `start(port)` | Listens and serves until the program is stopped |
+| `handle(req) -> Response` | Answers a `Request` without any network, for tests; make one with `requestNew(method, target)` |
+| `serveOne(listener) -> bool` | Serves a single client, for a loop of your own |
+
+- **Routes:** a `:name` segment matches any text and lands in `req.params`.
+  Exact text wins over a `:name`. A trailing `/` matters. No match answers
+  404, or 405 with `Allow` if only the method is wrong. A GET route also
+  answers HEAD.
+- **Middleware** runs for every request, matched or not. It returns
+  `next.run(req)`'s response, or its own to stop there.
+- **Errors:** `throw httpError(status, message)` answers with that status and
+  message, from any depth. Any other error is logged in full and answered
+  with a plain 500. Either way the middleware around it is skipped.
+
+**`Request`** — `id`, `method`, `path` and `query` (both decoded), `rawPath`,
+`params`, `headers`, `body`, `log`, `state` (a map that middleware can leave
+values in) and `shared`. `jsonBody() -> map` answers 400 by itself if the body
+isn't a JSON object.
+
+**`RequestHeaders`** — `host`, `userAgent`, `accepts` (`accept` is reserved),
+`contentType`, `contentLength` (an `int`), `authorization`, `cookie`,
+`origin`, `referer`. Read any other with `value(name)` (`""` if absent) or
+`contains(name)`, in any letter case.
+
+**`Response`** — `status`, `headers`, `body`. Build one with `respondText`,
+`respondHtml`, `respondJson(map)`, `respondRedirect(location)`,
+`respondError(status, message)` or `respond(status, contentType, body)`, then
+change what differs. `headers` has the fields `contentType`, `cacheControl` and
+`location`; use `set(name, value)` for any other. A line break in a value is
+an error, so user input can't add headers. The server itself writes `Date`,
+`Content-Length`, `Connection: close`, `X-Request-Id` and
+`X-Content-Type-Options: nosniff`.
+
+**`Logger`** — `debug`/`info`/`warn`/`error` `(message, fields)` each write
+one line of JSON to `stdout`: `time`, `level`, `msg`, then the fields.
+`level` may also be `"off"`. `with(fields)` makes a logger that repeats
+`fields` on every line; `req.log` is one, carrying `request_id`. Every request
+is logged with its `method`, `path`, `status`, `duration_ms` and `bytes`. The
+query string is left out, since it may hold secrets.
+
+**Limits:** one client at a time, so an idle one can hold up the rest until
+`timeoutMs`. No TLS, keep-alive, chunked bodies, or more than one
+`Set-Cookie` per response. Running out of stack (§13.3) in a handler can't be
+caught, and stops the server.
+
+Function names are shared by the whole program (§3.1), so a program that
+imports this can't define a function named like one in `string.std.butter` or
+`json.std.butter` either.
 
 ---
 
