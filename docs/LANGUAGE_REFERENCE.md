@@ -36,7 +36,7 @@ this document, it doesn't exist in Butter.
 - `.` and `..` are distinct tokens (`..` — range/slice — is checked first,
   so a single `.` never misparses as half of `..`).
 
-### 1.1 Keywords (58, all reserved — cannot be used as identifiers)
+### 1.1 Keywords (61, all reserved — cannot be used as identifiers)
 
 | Category | Keywords |
 |---|---|
@@ -50,6 +50,7 @@ this document, it doesn't exist in Butter.
 | Environment | `getenv` `hasenv` `args` |
 | Filesystem | `exists` `listDir` `remove` `rename` `mkdir` |
 | Process | `exec` |
+| Network | `listen` `accept` `connect` |
 | Time / random | `now` `random` |
 | Statement | `print` |
 
@@ -756,9 +757,9 @@ Always all present, so a handler can read any without a guard:
 | `error` | The `RuntimeError` tag name (e.g. `"KeyNotFound"`) — stable, safe to branch on |
 | `message` | Human-readable text (identical to what an uncaught error prints) — **not** a compatibility promise |
 | `operation` | e.g. `"open"`, `""` if none |
-| `path` | The file/path involved, `""` if none |
+| `path` | The file/path or `host:port` involved, `""` if none |
 
-### 13.2 Catchable errors (29)
+### 13.2 Catchable errors (34)
 
 `TypeMismatch`, `DivisionByZero`, `Overflow`, `IndexOutOfBounds`,
 `ByteOutOfRange`, `StreamReadFailed`, `StreamWriteFailed`,
@@ -769,7 +770,8 @@ Always all present, so a handler can read any without a guard:
 `ListDirFailed`, `RemoveFailed`, `RenameFailed`, `MkdirFailed`,
 `ProcessesUnavailable`, `ProcessSpawnFailed`,
 `ProcessTerminatedAbnormally`, `ClockUnavailable`, `InvalidRange`,
-`InvalidCharLength`.
+`InvalidCharLength`, `NetworkUnavailable`, `ListenFailed`,
+`AcceptFailed`, `ConnectFailed`, `SocketTimeout`.
 
 ### 13.3 Not catchable
 
@@ -851,6 +853,50 @@ close h
   (§14). A closed or invalid stream is `RuntimeError.StreamClosed`.
 - **Relative paths resolve against the process's current directory**,
   not any source file's own directory (unlike `import`, §3.1).
+
+### 15.1 TCP sockets
+
+```butter
+int server := listen(8080)          # 127.0.0.1 only
+int conn := accept(server, 5000)     # waits for a client
+
+int[256] buf
+int n := read(conn, buf)
+write(conn, "got ${n} bytes\n")
+close conn
+close server
+
+int out := connect("example.com", 80, 5000)
+```
+
+- `listen(port)` / `listen(host, port)` → a listener. `host` is an **IP
+  address**, never a name, and defaults to `"127.0.0.1"`, which only this
+  machine can reach. Use `"0.0.0.0"` to accept other machines.
+- `accept(listener)` / `accept(listener, timeout_ms)` → a connection.
+  Waits **without limit** for a client. Flushes `stdout`/`stderr` first,
+  so a server's output is visible while it waits.
+- `connect(host, port)` / `connect(host, port, timeout_ms)` → a
+  connection. `host` is an IP address or a name.
+- A connection is **readable and writable**; `read`/`write`/`close` work
+  as they do for a file (§14–15). `read` returns `0` once the peer closes.
+  A listener is neither readable nor writable, only `accept`ed and closed.
+- **Writes are buffered**, and sent when the buffer fills, before a `read`
+  on the same connection has to wait, and on `close`.
+- `timeout_ms` limits **each** read and write (and the connect itself), not
+  the connection's whole life. `0` or omitted means no limit. Exceeding it
+  is `SocketTimeout`.
+- After **any** failed read or write, every later one on that connection
+  fails too. Only `close` is still useful.
+- Failure: `ListenFailed`, `AcceptFailed`, `ConnectFailed`, with the
+  address in the `Error`'s `path` for the first and last. A port must be
+  `1..65535`. On Windows a refused connection takes about two seconds, and
+  its message says `Unexpected` rather than `ConnectionRefused`.
+- Listeners and connections share the table of 8 open files
+  (`TooManyOpenFiles`), and any still open are closed when the program
+  halts.
+- Own capability gate (`Host.net`). No gate → `NetworkUnavailable`.
+- One client at a time: Butter has no concurrency. No TLS, UDP or Unix
+  sockets.
 
 ---
 
@@ -1262,7 +1308,7 @@ the program does its own reading.
 | `ByteOutOfRange` | ✓ | A `write(...)` buffer element, or `chr(...)`'s argument, isn't an int in `0..255` |
 | `StreamReadFailed` / `StreamWriteFailed` | ✓ | Underlying I/O error on `read`/`write` |
 | `FileOpenFailed` | ✓ | `open` couldn't open the path (missing, no permission, ...) |
-| `TooManyOpenFiles` | ✓ | More than 8 files open at once |
+| `TooManyOpenFiles` | ✓ | More than 8 files, listeners and connections open at once |
 | `FileCloseFailed` | ✓ | Flushing a file's buffered writes failed |
 | `StreamNotReadable` / `StreamNotWritable` | ✓ | `read`/`write` against a stream opened the wrong direction |
 | `StreamClosed` | ✓ | Using an already-`close`d (or never-valid) file stream |
@@ -1279,6 +1325,11 @@ the program does its own reading.
 | `ProcessesUnavailable` | ✓ | No process-spawn capability granted (`exec`) |
 | `ProcessSpawnFailed` | ✓ | `exec`'s command couldn't be started |
 | `ProcessTerminatedAbnormally` | ✓ | `exec`'s child didn't exit normally |
+| `NetworkUnavailable` | ✓ | No network capability granted (`listen`, `connect`) |
+| `ListenFailed` | ✓ | `listen`'s address or port is invalid, in use, or not permitted |
+| `AcceptFailed` | ✓ | `accept`'s operand isn't a listener, or no client could be accepted |
+| `ConnectFailed` | ✓ | `connect`'s host couldn't be found or reached, or refused |
+| `SocketTimeout` | ✓ | A connect, read or write took longer than the connection's timeout |
 | `ClockUnavailable` | ✓ | No clock capability granted (`now`, `random` without a seed) |
 | `InvalidRange` | ✓ | `random(start, end)` with `start >= end` |
 | `InvalidCharLength` | ✓ | `ord(s)` where `s` isn't exactly one byte |

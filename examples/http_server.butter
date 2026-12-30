@@ -1,0 +1,195 @@
+# A small HTTP/1.1 server on top of listen/accept/read/write. Run with:
+#
+#   zig build run -- examples/http_server.butter -- 8080
+#
+# then open http://127.0.0.1:8080/ or try:
+#
+#   curl -i -d "hello" http://127.0.0.1:8080/echo
+#
+# It serves one client at a time and closes each connection after one reply.
+# Stop it with Ctrl+C.
+import "string.std.butter"
+
+# ---- Reading a request ----------------------------------------------------
+
+func badRequest(string message) -> Error {
+    return Error{error: "BadRequest", message: message, operation: "", path: ""}
+}
+
+func tooLarge() -> Error {
+    return Error{error: "TooLarge", message: "request too large", operation: "", path: ""}
+}
+
+# The next bytes the client sends. The timeout given to `accept` limits one
+# read; `deadline` also stops a client that sends a byte at a time forever.
+func readSome(int conn, float deadline) -> string {
+    if now() > deadline {
+        throw badRequest("request took too long")
+    }
+    int[512] buf
+    int n := read(conn, buf)
+    if n == 0 {
+        throw badRequest("connection closed before the request ended")
+    }
+    list bytes
+    for i in 0..n {
+        push(bytes, chr(buf[i]))
+    }
+    return join(bytes, "")
+}
+
+func parseHeaders(list lines) -> map {
+    map headers
+    for i in 1..len(lines) {
+        string line := lines[i]
+        int colon := indexOf(line, ":")
+        if colon < 1 {
+            throw badRequest("malformed header")
+        }
+        headers[toLower(line[0..colon])] := trim(line[(colon + 1)..len(line)])
+    }
+    return headers
+}
+
+func bodyLength(map headers) -> int {
+    if has(headers, "transfer-encoding") {
+        throw badRequest("chunked bodies are not supported")
+    }
+    if !has(headers, "content-length") {
+        return 0
+    }
+    string text := headers["content-length"]
+    if !isDigit(text) or len(text) > 9 {
+        throw badRequest("malformed Content-Length")
+    }
+    return int(text)
+}
+
+# A map with "method", "path", "headers" and "body".
+func readRequest(int conn) -> map {
+    int maxHead := 8192
+    int maxBody := 65536
+    float deadline := now() + 10.0
+    string crlf := chr(13) + "\n"
+
+    string data := ""
+    int headEnd := -1
+    while headEnd < 0 {
+        if len(data) > maxHead {
+            throw tooLarge()
+        }
+        data := data + readSome(conn, deadline)
+        headEnd := indexOf(data, crlf + crlf)
+    }
+
+    list lines := split(data[0..headEnd], crlf)
+    list words := split(lines[0], " ")
+    if len(words) != 3 {
+        throw badRequest("malformed request line")
+    }
+    map headers := parseHeaders(lines)
+    int length := bodyLength(headers)
+    if length > maxBody {
+        throw tooLarge()
+    }
+
+    string first := data[(headEnd + 4)..len(data)]
+    list pieces := [first]
+    int got := len(first)
+    while got < length {
+        string piece := readSome(conn, deadline)
+        push(pieces, piece)
+        got := got + len(piece)
+    }
+    string body := join(pieces, "")
+
+    list target := split(words[1], "?")
+    map request
+    request["method"] := words[0]
+    request["path"] := target[0]
+    request["headers"] := headers
+    request["body"] := body[0..length]
+    return request
+}
+
+# ---- Writing a response ---------------------------------------------------
+
+func respond(int conn, string status, string contentType, string body) -> int {
+    string crlf := chr(13) + "\n"
+    write(conn, "HTTP/1.1 ${status}${crlf}")
+    write(conn, "Content-Type: ${contentType}${crlf}")
+    write(conn, "Content-Length: ${len(body)}${crlf}")
+    write(conn, "Connection: close${crlf}${crlf}")
+    return write(conn, body)
+}
+
+# ---- Routes ---------------------------------------------------------------
+# Each handler takes the request and returns a map with "type" and "body".
+
+func home(map request) -> map {
+    return {"type": "text/html", "body": "<h1>Hello from Butter</h1><p><a href='/time'>time</a></p>"}
+}
+
+func time(map request) -> map {
+    return {"type": "text/plain", "body": "${now()}\n"}
+}
+
+func echo(map request) -> map {
+    return {"type": "application/octet-stream", "body": request["body"]}
+}
+
+func serve(int conn, map routes) -> string {
+    try {
+        map request := readRequest(conn)
+        string route := request["method"] + " " + request["path"]
+        if !has(routes, route) {
+            respond(conn, "404 Not Found", "text/plain", "not found\n")
+            return "404 " + route
+        }
+        func(map) map handler := routes[route]
+        map response := handler(request)
+        respond(conn, "200 OK", response["type"], response["body"])
+        return "200 " + route
+    } catch e {
+        if e.error == "BadRequest" {
+            respond(conn, "400 Bad Request", "text/plain", e.message + "\n")
+            return "400 " + e.message
+        }
+        if e.error == "TooLarge" {
+            respond(conn, "413 Content Too Large", "text/plain", e.message + "\n")
+            return "413"
+        }
+        # A socket error: there is nobody left to answer.
+        throw e
+    }
+    return ""
+}
+
+# ---- Main loop ------------------------------------------------------------
+
+map routes
+routes["GET /"] := home
+routes["GET /time"] := time
+routes["POST /echo"] := echo
+
+int port := 8080
+if len(args) > 0 {
+    port := int(args[0])
+}
+int server := listen(port)
+print "listening on http://127.0.0.1:${port}/"
+
+while true {
+    int conn := accept(server, 5000)
+    # One bad client must not stop the server.
+    try {
+        print serve(conn, routes)
+    } catch e {
+        print "dropped a client: ${e.message}"
+    }
+    try {
+        close conn
+    } catch e {
+        print "dropped a client: ${e.message}"
+    }
+}

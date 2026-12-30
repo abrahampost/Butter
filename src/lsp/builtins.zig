@@ -36,7 +36,7 @@ const Entry = struct { kw: lexer.TokenType, name: []const u8, b: Builtin };
 
 const table = [_]Entry{
     .{ .kw = .kw_print, .name = "print", .b = .{ .signature = "print <expr>", .doc = "Writes expr's human-readable rendering to stdout, followed by a newline." } },
-    .{ .kw = .kw_close, .name = "close", .b = .{ .signature = "close <stream>", .doc = "Closes an open file stream. Closing stdin/stdout/stderr is rejected." } },
+    .{ .kw = .kw_close, .name = "close", .b = .{ .signature = "close <stream>", .doc = "Closes an open file, connection, or listener. Closing stdin/stdout/stderr is rejected." } },
     .{ .kw = .kw_exit, .name = "exit", .b = .{ .signature = "exit <int>", .doc = "Halts the program immediately with the given exit code." } },
     .{ .kw = .kw_throw, .name = "throw", .b = .{ .signature = "throw <expr>", .doc = "Raises expr as an error, unwinding to the nearest enclosing try/catch." } },
     .{ .kw = .kw_len, .name = "len", .b = .{ .signature = "func len(list|map|string|array) -> int", .doc = "The number of elements (list/array), keys (map), or bytes (string)." } },
@@ -59,6 +59,9 @@ const table = [_]Entry{
     .{ .kw = .kw_rename, .name = "rename", .b = .{ .signature = "func rename(from: string, to: string) -> bool", .doc = "Moves/renames from to to; true if from existed." } },
     .{ .kw = .kw_mkdir, .name = "mkdir", .b = .{ .signature = "func mkdir(path: string) -> bool", .doc = "Creates path as a directory; true if a new directory was made." } },
     .{ .kw = .kw_exec, .name = "exec", .b = .{ .signature = "func exec(command: string, args: list) -> map\nfunc exec(command: string, args: list, input: string) -> map", .doc = "Runs command, waits for exit, and returns {stdout, stderr, exit_code}. input, if given, is written to the child's stdin before it's read; omitted, stdin is empty." } },
+    .{ .kw = .kw_listen, .name = "listen", .b = .{ .signature = "func listen(port: int) -> stream\nfunc listen(host: string, port: int) -> stream", .doc = "Opens a TCP port for accept. host is an IP address, 127.0.0.1 if omitted; \"0.0.0.0\" accepts clients from other machines." } },
+    .{ .kw = .kw_accept, .name = "accept", .b = .{ .signature = "func accept(listener: stream) -> stream\nfunc accept(listener: stream, timeout_ms: int) -> stream", .doc = "Waits for a client, evaluating to a stream that both read and write work on. timeout_ms limits each later read and write, not the wait itself." } },
+    .{ .kw = .kw_connect, .name = "connect", .b = .{ .signature = "func connect(host: string, port: int) -> stream\nfunc connect(host: string, port: int, timeout_ms: int) -> stream", .doc = "Opens a TCP connection, evaluating to a stream that both read and write work on. timeout_ms limits the connect and each later read and write." } },
     .{ .kw = .kw_now, .name = "now", .b = .{ .signature = "func now() -> float", .doc = "The current wall-clock time, as seconds since the Unix epoch." } },
     .{ .kw = .kw_random, .name = "random", .b = .{ .signature = "func random() -> float\nfunc random(start: int, end: int) -> int", .doc = "A uniform float in [0, 1), or a uniform int in [start, end)." } },
     .{ .kw = .kw_ord, .name = "ord", .b = .{ .signature = "func ord(string) -> int", .doc = "The byte value (0..255) of a single-byte string." } },

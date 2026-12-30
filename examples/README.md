@@ -19,6 +19,7 @@
 | [cli_args.butter](cli_args.butter) | **Runs today** | The bare `args` keyword (GRAMMAR.bnf design note 3p, ISA.bnf's PUSH_ARGS) — everything after a literal `--` on the CLI's own command line, as a `list` of strings. Needs `-- <name> ...` passed on the command line. |
 | [dir_ops.butter](dir_ops.butter) | **Runs today** | `exists`/`listDir`/`remove`/`rename`/`mkdir` (GRAMMAR.bnf design note 3w, ISA.bnf section 16) — checking a path without opening it, listing a real directory's entries, moving/deleting a scratch file, and creating/removing a scratch directory, each showing the "absent"/"already there" is-a-no-op bool split and a genuine failure caught via `try`/`catch`. Creates and cleans up `examples/dir_ops_scratch.txt` and `examples/dir_ops_scratch_dir`. |
 | [exec.butter](exec.butter) | **Runs today** | `exec(command, args)` (GRAMMAR.bnf design note 3x, ISA.bnf section 17) — spawning a real child process and capturing its `stdout`/`stderr`/`exit_code` as a `map`, plus a missing-program `ProcessSpawnFailed` caught via `try`/`catch`. Picks a small per-OS shell command via `hasenv("windir")`. |
+| [http_server.butter](http_server.butter) | **Runs today** | `listen`/`accept`/`read`/`write` (GRAMMAR.bnf design note 3ah, ISA.bnf section 24) — a small HTTP server: request parsing, routing through a map of functions, size limits, timeouts, and 200/400/404/413 responses. Runs until Ctrl+C. |
 | [time_random.butter](time_random.butter) | **Runs today** | `now()`/`random()`/`random(a, b)` (GRAMMAR.bnf design note 3y, ISA.bnf section 18) — a timestamp, a crude time+randomness unique ID, a die roll and a coin flip via `random(a, b)`'s end-exclusive range, an empty-range `InvalidRange` caught via `try`/`catch`, and a trivial `now()`-based timing measurement. |
 | [string_interpolation.butter](string_interpolation.butter) | **Runs today** | `"...${expr}..."` interpolation (GRAMMAR.bnf design note 3ae, ISA.bnf section 23) — a variable, arithmetic, a struct field, a function call, list/map values and indexing, an enum variant, escaping a literal `${`/`$` with `\$`, and a nested interpolated string inside `${...}`. |
 
@@ -44,6 +45,7 @@ zig build run -- --stdin < examples/basic_math.butter
 zig build run -- examples/cli_args.butter -- Ada Grace
 zig build run -- examples/dir_ops.butter
 zig build run -- examples/exec.butter
+zig build run -- examples/http_server.butter -- 8080
 zig build run -- examples/time_random.butter
 zig build run -- examples/string_interpolation.butter
 ```

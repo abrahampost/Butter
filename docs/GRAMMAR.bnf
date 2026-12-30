@@ -49,6 +49,7 @@ KEYWORD      ::= 'print' | 'if' | 'else' | 'while' | 'or' | 'and'
                | 'throw' | 'try' | 'catch' | 'getenv' | 'hasenv'
                | 'exists' | 'listDir' | 'remove' | 'rename' | 'mkdir'
                | 'exec'
+               | 'listen' | 'accept' | 'connect'
                | 'now' | 'random'
                | 'struct' | 'enum'
                | 'ord' | 'chr' | 'join'
@@ -291,6 +292,9 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
                       | <rename-expr>
                       | <mkdir-expr>
                       | <exec-expr>
+                      | <listen-expr>
+                      | <accept-expr>
+                      | <connect-expr>
                       | <now-expr>
                       | <random-expr>
                       | <struct-literal>
@@ -384,6 +388,12 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
    `execExpr`). *)
 <exec-expr>         ::= 'exec' '(' <expression> ',' <expression> ')'
                        | 'exec' '(' <expression> ',' <expression> ',' <expression> ')'
+
+(* TCP sockets (design note 3ah). The optional operands are distinguished
+   purely by argument count, like <exec-expr>'s. *)
+<listen-expr>       ::= 'listen' '(' [ <expression> ',' ] <expression> ')'
+<accept-expr>       ::= 'accept' '(' <expression> [ ',' <expression> ] ')'
+<connect-expr>      ::= 'connect' '(' <expression> ',' <expression> [ ',' <expression> ] ')'
 
 (* Time, clock, and randomness (design note 3y). Neither 'now' nor 'random'
    is a <type> keyword, so a bare <expr-stmt> use of either is legal too.
@@ -1217,6 +1227,24 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
      `return`/`exit`/`throw`/an uncaught error, exactly as before this
      feature existed. *)
 
+(* --- TCP sockets (design note 3ah) ---
+   - `listen` evaluates to a listener; `accept` and `connect` evaluate to a
+     connection. Both are ordinary STREAMS, so `read`/`write`/`close`
+     (design notes 3k, 3l) need no socket form of their own. A connection
+     is the only stream that is both readable and writable.
+   - `listen(port)` BINDS LOOPBACK. Reaching other machines has to be
+     spelled out (`listen("0.0.0.0", port)`), so no program exposes a port
+     by accident.
+   - THE TIMEOUT BELONGS TO THE CONNECTION, given once where it is opened,
+     and limits each operation rather than the connection's whole life.
+     `accept`'s own wait has none: a server with no clients is not failing.
+   - A FAILED CONNECTION STAYS FAILED. After a timeout there is no knowing
+     which bytes crossed, so nothing later on it could be trusted.
+   - WRITES ARE SENT BEFORE A READ WAITS. Otherwise a request still sitting
+     in the buffer would leave both sides waiting for each other.
+   - `listen` takes no host names, since a name can stand for several
+     addresses and only one can be bound. *)
+
 (* --- import/export ---
    - Function AND struct/enum declarations may be exported/imported (design
      notes 3z, 3aa extend this to type declarations; design note 3af extends
@@ -1324,7 +1352,7 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
      carries no diagnostic detail — most of them. `error` is the stable one
      to branch on (`if e.error == "KeyNotFound"`); `message`'s exact wording
      is not a compatibility promise.
-   - NOT EVERY ERROR IS CATCHABLE. The 29 that are, are the ones a program
+   - NOT EVERY ERROR IS CATCHABLE. The 34 that are, are the ones a program
      could plausibly do something about — `TypeMismatch`, `DivisionByZero`,
      `Overflow`, `IndexOutOfBounds`, `ByteOutOfRange`, `KeyNotFound`,
      `JsonParseFailed`, `NumberParseFailed`, `InvalidExitCode`,
@@ -1332,7 +1360,9 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
      (design note 3w), `ProcessesUnavailable`, `ProcessSpawnFailed`,
      `ProcessTerminatedAbnormally`
      (design note 3x), `ClockUnavailable`, `InvalidRange` (design note 3y),
-     `InvalidCharLength` (design note 3ab), and the ten stream/file ones.
+     `InvalidCharLength` (design note 3ab), `NetworkUnavailable`,
+     `ListenFailed`, `AcceptFailed`, `ConnectFailed`, `SocketTimeout`
+     (design note 3ah), and the ten stream/file ones.
      `StackOverflow`, `StackUnderflow`, `CallStackOverflow`
      and `HandlerStackOverflow` are NOT: they are VM-integrity failures, not
      program conditions, and running a handler needs the very stack room

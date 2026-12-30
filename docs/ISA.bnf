@@ -548,6 +548,15 @@
                                                (GRAMMAR.bnf design note 3x)
                                                compiles to.
 
+   LISTEN                   ( host port -- stream )
+   ACCEPT                   ( listener timeout -- stream )
+   CONNECT                  ( host port timeout -- stream )
+                                               TCP sockets; full detail in
+                                               section 24. The compiler
+                                               pushes "127.0.0.1" for an
+                                               omitted host and 0 (no limit)
+                                               for an omitted timeout.
+
    EXIT                     ( code -- )        pops code (must be INT;
                                                TypeMismatch otherwise;
                                                InvalidExitCode unless
@@ -1021,7 +1030,7 @@
    again to the real stream.
 
    EVERYTHING OUTSIDE THE VM IS INJECTED. `Vm.run` takes a
-   `Host { out, err, in, fs }`. `out` is required; `in`, `err`, and `fs` are
+   `Host { out, err, in, fs, ... }`. `out` is required; `in`, `err`, and `fs` are
    each optional, and an absent one behaves like the shell redirection or
    permission it stands in for: a missing `in` makes every READ report 0, a
    missing `err` drops written bytes after counting them, and a missing `fs`
@@ -1032,9 +1041,9 @@
    10. FILES (OPEN, CLOSE — section 3; one new runtime table)
    -------------------------------------------------------------------------- *)
 
-   `open`/`close` add one piece of VM state: a fixed table of open files
-   (`Vm.files`, `max_open_files = 8` slots of `?OpenFile`), part of the `Vm`
-   struct itself. `Value.stream`'s `.file` payload is a `u32` INDEX into
+   `open`/`close` add one piece of VM state: a fixed table of open streams
+   (`Vm.streams`, `max_open_streams = 8` slots of `?OpenStream`), part of
+   the `Vm` struct itself and shared with sockets (section 24). `Value.stream`'s `.file` payload is a `u32` INDEX into
    this table, never a raw OS handle — copying a stream value copies only
    which slot it names. The real resource (an `std.Io.File`, a buffered
    reader OR writer — a file is opened in exactly one direction — and its
@@ -1084,15 +1093,15 @@
                                            way.
 
    READ/WRITE/WRITE_BYTES (section 9) work on a file stream unchanged,
-   dispatching through `Vm.readerFor`/`writerFor` (`Vm.fileEntry` looks up
+   dispatching through `Vm.readerFor`/`writerFor` (`Vm.streamEntry` looks up
    the table entry and returns whichever half of its `Handle` exists):
    reading a stream opened `write`/`append` (or writing to one opened
    `read`) is `RuntimeError.StreamNotReadable`/`StreamNotWritable`; a closed
    or invalid slot is `RuntimeError.StreamClosed`.
 
    EVERY OPEN FILE IS CLOSED ON THE WAY OUT OF `run`, whether it halted
-   normally or failed (`Vm.closeAllFiles`, run from an `errdefer` and
-   explicitly on the HALT path) — bounded by `max_open_files` while running,
+   normally or failed (`Vm.closeAllStreams`, run from an `errdefer` and
+   explicitly on the HALT path) — bounded by `max_open_streams` while running,
    since the table has no allocator to grow with.
 
    `Vm.diagnostic` carries detail a bare Zig error tag can't: the four
@@ -1372,7 +1381,7 @@
    must stay in exact sync — the former hardcodes the field indices the
    latter's declaration order fixes.
 
-   CATCHABLE vs NOT. Twenty-nine RuntimeError variants are catchable:
+   CATCHABLE vs NOT. Thirty-four RuntimeError variants are catchable:
    TypeMismatch, DivisionByZero, Overflow, IndexOutOfBounds, ByteOutOfRange,
    StreamReadFailed, StreamWriteFailed, FileOpenFailed, TooManyOpenFiles,
    FileCloseFailed, StreamNotReadable, StreamNotWritable, StreamClosed,
@@ -1380,8 +1389,9 @@
    NumberParseFailed, InvalidExitCode, ListDirFailed, RemoveFailed,
    RenameFailed, MkdirFailed (section 16), ProcessesUnavailable,
    ProcessSpawnFailed, ProcessTerminatedAbnormally (section 17),
-   ClockUnavailable, InvalidRange (section 18), and InvalidCharLength
-   (section 21).
+   ClockUnavailable, InvalidRange (section 18), InvalidCharLength
+   (section 21), and NetworkUnavailable, ListenFailed, AcceptFailed,
+   ConnectFailed and SocketTimeout (section 24).
 
    Four are not: StackOverflow, StackUnderflow, CallStackOverflow, and
    HandlerStackOverflow. These are VM-integrity failures rather than program
@@ -2342,4 +2352,48 @@
    is known up front (here, at COMPILE time, from the source text itself,
    rather than JOIN's own runtime list length), so one exactly-sized
    allocation replaces what would otherwise be n-1 growing, re-copied ones.
+
+
+(* --------------------------------------------------------------------------
+   24. TCP SOCKETS (LISTEN, ACCEPT, CONNECT — three new opcodes, no new value
+       kind; GRAMMAR.bnf design note 3ah)
+   -------------------------------------------------------------------------- *)
+
+   A listener and a connection are two more kinds of entry in section 10's
+   open-stream table, named by the same `Value.stream` `.file` payload.
+   `net.zig` owns everything about the sockets themselves; the VM only
+   stores them and turns their Zig errors into `RuntimeError`s.
+
+   LISTEN       ( host port -- stream )   host must be string-shaped and port
+                                       an INT (TypeMismatch otherwise).
+                                         - `NetworkUnavailable` if `Host.net`
+                                           is null.
+                                         - `TooManyOpenFiles` if every table
+                                           slot is in use.
+                                         - `ListenFailed` otherwise.
+   ACCEPT       ( listener timeout -- stream )   timeout must be an INT.
+                                       Flushes `Host.out`/`Host.err`, then
+                                       waits without limit for a client.
+                                         - `AcceptFailed` if the stream isn't
+                                           a listener, the timeout is
+                                           negative, or the wait fails.
+                                         - `StreamClosed`/`TooManyOpenFiles`
+                                           as for any other stream.
+   CONNECT      ( host port timeout -- stream )   as LISTEN, but
+                                       `ConnectFailed`, or `SocketTimeout`
+                                       if the timeout runs out first.
+
+   READ, WRITE, WRITE_BYTES and CLOSE are unchanged. `Vm.readerFor` and
+   `writerFor` hand them a connection's own `std.Io.Reader`/`Writer`, whose
+   implementation in `net.zig` applies the timeout and sends buffered writes
+   before a read waits. A failure is `StreamReadFailed`/`StreamWriteFailed`
+   with the socket's own cause in `Vm.diagnostic`, or `SocketTimeout`.
+
+   HOW A TIMEOUT WORKS. `std.Io.net` streams have none, so the operation
+   races a timer and the loser is canceled (`net.withTimeout`). With no
+   timeout set there is no race and no extra cost.
+
+   A BUSY PORT IS DETECTED BY CONNECTING TO IT, because `std.Io.net` lets two
+   servers bind the same port and silently share its clients. On Windows
+   this makes a successful LISTEN take about 0.2 seconds.
    ========================================================================== *)
