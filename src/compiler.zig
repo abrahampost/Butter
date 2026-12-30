@@ -187,9 +187,8 @@ const Local = struct {
     named_ref: ?NamedTypeRef = null,
     /// Set only when `value_type == .func` (GRAMMAR.bnf design note 3ad) —
     /// the declared signature any function value stored here must match.
-    /// Borrowed straight from the declaring `ast.Param`/`ast.Stmt.VarDecl`
-    /// (needs no resolution the way `named_ref` does, since a signature's
-    /// own param/return types are always plain scalars).
+    /// Borrowed straight from the declaring `ast.Param`/`ast.Stmt.VarDecl`;
+    /// any struct/enum it names was checked by `checkFuncSig`.
     func_sig: ?*const ast.FuncSig = null,
 };
 
@@ -383,6 +382,8 @@ const FunctionInfo = struct {
     /// Set only when `return_type == .named` — see `Local.named_ref`'s doc
     /// comment for why this travels as a sibling field.
     return_named_ref: ?NamedTypeRef,
+    /// `return_named_ref`'s declared name, compared against a `FuncSig`'s.
+    return_named_type: ?[]const u8 = null,
     arity: u32,
     index: u32,
     module: usize,
@@ -673,6 +674,7 @@ pub const Compiler = struct {
                     return self.fail(SemanticError.DuplicateFunction, f.name, "function already declared");
                 }
                 self.current_line = stmt.line;
+                for (f.params) |p| if (p.func_sig) |sig| try self.checkFuncSig(sig);
                 const param_named_refs = try self.allocator.alloc(?NamedTypeRef, f.params.len);
                 for (f.params, 0..) |p, i| {
                     param_named_refs[i] = if (p.type == .named) (try self.resolveDeclaredType(p.type, p.named_type)).named_ref else null;
@@ -685,6 +687,7 @@ pub const Compiler = struct {
                     .return_array_size = f.return_array_size,
                     .return_type = f.return_type,
                     .return_named_ref = return_named_ref,
+                    .return_named_type = f.return_named_type,
                     .arity = totalParamWidth(f.params),
                     .index = @intCast(self.functions.items.len),
                     .module = mi,
@@ -735,6 +738,7 @@ pub const Compiler = struct {
                     }
                 }
 
+                for (md.params) |p| if (p.func_sig) |sig| try self.checkFuncSig(sig);
                 const params = try self.allocator.alloc(ast.Param, md.params.len + 1);
                 errdefer self.allocator.free(params);
                 params[0] = .{ .type = .named, .named_type = md.receiver_type, .name = md.receiver_name };
@@ -1032,6 +1036,12 @@ pub const Compiler = struct {
         return .{ .type = .named, .named_ref = .{ .index = @intCast(index), .is_enum = decl.kind == .enum_decl } };
     }
 
+    /// Reports any struct/enum name in `sig` that isn't declared and visible here.
+    fn checkFuncSig(self: *Compiler, sig: *const ast.FuncSig) CompileError!void {
+        for (sig.param_types, sig.param_named_types) |t, name| _ = try self.resolveDeclaredType(t, name);
+        _ = try self.resolveDeclaredType(sig.return_type, sig.return_named_type);
+    }
+
     fn fail(self: *Compiler, comptime err: SemanticError, name: []const u8, message: []const u8) CompileError {
         self.diagnostic = .{ .path = self.current_module_path, .line = self.current_line, .name = name, .message = message };
         return err;
@@ -1113,42 +1123,46 @@ pub const Compiler = struct {
     }
 
     /// Whether a function with `info`'s own signature can be used as a
-    /// function VALUE at all — every parameter and the return type must be
-    /// a plain scalar (int/float/bool/string/map/list), never an array, a
-    /// struct/enum, or (recursively) another function type (GRAMMAR.bnf
-    /// design note 3ad). Structural, so this doubles as the base check
+    /// function VALUE at all — no parameter or return type may be an array
+    /// or another function type (GRAMMAR.bnf design note 3ad). Structural, so this doubles as the base check
     /// `funcSigMatchesInfo` builds on: a function that fails this can never
     /// match any declared `FuncSig` either.
     fn functionIsValueEligible(info: FunctionInfo) bool {
         for (info.params) |p| {
-            if (p.array_size != null or p.type == .named or p.type == .func) return false;
+            if (p.array_size != null or p.type == .func) return false;
         }
-        return info.return_array_size == null and info.return_type != .named and info.return_type != .func;
+        return info.return_array_size == null and info.return_type != .func;
     }
 
-    /// Whether two function-value TYPES (both structural, scalar-only
-    /// signatures — GRAMMAR.bnf design note 3ad) describe the same shape.
+    /// Whether two types are the same one, comparing a struct/enum by name.
+    fn sameSigType(a: ast.ValueType, a_name: ?[]const u8, b: ast.ValueType, b_name: ?[]const u8) bool {
+        if (a != b) return false;
+        return a != .named or std.mem.eql(u8, a_name.?, b_name.?);
+    }
+
+    /// Whether two function-value TYPES (GRAMMAR.bnf design note 3ad)
+    /// describe the same shape.
     fn funcSigEqual(a: ast.FuncSig, b: ast.FuncSig) bool {
         if (a.param_types.len != b.param_types.len) return false;
-        for (a.param_types, b.param_types) |x, y| {
-            if (x != y) return false;
+        for (a.param_types, a.param_named_types, b.param_types, b.param_named_types) |x, x_name, y, y_name| {
+            if (!sameSigType(x, x_name, y, y_name)) return false;
         }
-        return a.return_type == b.return_type;
+        return sameSigType(a.return_type, a.return_named_type, b.return_type, b.return_named_type);
     }
 
     /// Whether a concrete function's own signature (`info`) matches a
     /// declared function-value type (`sig`) — used wherever a bare
     /// function-name expression (`StaticType.func_value`) is checked
     /// against an expected `func(...)...` position. Requires
-    /// `functionIsValueEligible(info)` implicitly: an array/struct/enum
-    /// param or return type can never equal any plain-scalar `sig` entry.
+    /// `functionIsValueEligible(info)`: an array's element type alone would
+    /// otherwise look like a matching scalar.
     fn funcSigMatchesInfo(sig: *const ast.FuncSig, info: FunctionInfo) bool {
         if (!functionIsValueEligible(info)) return false;
         if (info.params.len != sig.param_types.len) return false;
-        for (info.params, sig.param_types) |p, t| {
-            if (p.type != t) return false;
+        for (info.params, sig.param_types, sig.param_named_types) |p, t, name| {
+            if (!sameSigType(p.type, p.named_type, t, name)) return false;
         }
-        return info.return_type == sig.return_type;
+        return sameSigType(info.return_type, info.return_named_type, sig.return_type, sig.return_named_type);
     }
 
     /// Whether a value of static type `actual` may be used where `expected`
@@ -1237,7 +1251,7 @@ pub const Compiler = struct {
                 }
                 // Not a local — does this name a top-level function instead
                 // (GRAMMAR.bnf design note 3ad)? Whether it's actually
-                // eligible to be used as a value (no array/struct/enum
+                // eligible to be used as a value (no array or function
                 // param or return type) is checked when this expression is
                 // actually compiled (`compileVariable`), same as `.call`'s
                 // own "real error raised when this call is actually
@@ -1263,10 +1277,13 @@ pub const Compiler = struct {
             .assign => |a| try self.inferType(a.value),
             .call => |c| blk: {
                 // A dynamic call through a func-typed local/parameter
-                // (GRAMMAR.bnf design note 3ad) — its result is always a
-                // plain scalar/map/list, per the signature restriction.
+                // (GRAMMAR.bnf design note 3ad) — its result has the
+                // signature's declared return type.
                 if (self.resolveLocal(c.name)) |local| {
-                    if (local.value_type == .func) break :blk StaticType{ .scalar = local.func_sig.?.return_type };
+                    if (local.value_type == .func) {
+                        const sig = local.func_sig.?;
+                        break :blk declaredToStatic(try self.resolveDeclaredType(sig.return_type, sig.return_named_type));
+                    }
                 }
                 const info = self.findFunction(c.name) orelse break :blk null; // real error raised when this call is actually compiled
                 if (info.return_array_size != null) break :blk null; // likewise ArrayUsedAsScalar, raised there
@@ -1631,6 +1648,7 @@ pub const Compiler = struct {
             if (d.type == .func and d.initializer == null) {
                 return self.fail(SemanticError.MissingFunctionInitializer, d.name, "a function-typed variable must be initialized; there is no default function value");
             }
+            if (d.func_sig) |sig| try self.checkFuncSig(sig);
             const named_ref: ?NamedTypeRef = if (d.type == .named) (try self.resolveDeclaredType(d.type, d.named_type)).named_ref else null;
             const dt: DeclaredType = .{ .type = d.type, .named_ref = named_ref, .func_sig = d.func_sig };
             if (d.initializer) |init_expr| {
@@ -2245,19 +2263,19 @@ pub const Compiler = struct {
     fn compileDynamicCall(self: *Compiler, c: ast.Expr.Call, local: Local) CompileError!FunctionInfo {
         const sig = local.func_sig.?;
         if (c.args.len != sig.param_types.len) return self.fail(SemanticError.ArityMismatch, c.name, "wrong number of arguments");
-        for (c.args, sig.param_types) |arg, t| {
-            try self.checkExpectedType(arg, DeclaredType.builtin(t), c.name, "argument's type does not match the parameter's declared type");
+        for (c.args, sig.param_types, sig.param_named_types) |arg, t, name| {
+            try self.checkExpectedType(arg, try self.resolveDeclaredType(t, name), c.name, "argument's type does not match the parameter's declared type");
             try self.compileExpr(arg);
         }
         _ = try self.chunk.emitWithOperand(self.allocator, .load_local, local.slot);
-        _ = try self.chunk.emit(self.allocator, .call_value);
+        _ = try self.chunk.emitWithOperand(self.allocator, .call_value, @intCast(c.args.len));
         return FunctionInfo{
             .name = c.name,
             .params = &.{},
             .param_named_refs = &.{},
             .return_array_size = null,
             .return_type = sig.return_type,
-            .return_named_ref = null,
+            .return_named_ref = (try self.resolveDeclaredType(sig.return_type, sig.return_named_type)).named_ref,
             .arity = @intCast(sig.param_types.len),
             .index = 0,
             .module = self.current_module,
@@ -2466,7 +2484,7 @@ pub const Compiler = struct {
         }
         const info = self.findFunction(name) orelse return self.fail(SemanticError.UndefinedVariable, name, "undefined variable");
         if (!self.functionVisible(info)) return self.fail(SemanticError.FunctionNotVisible, name, "function exists but isn't exported by a module this file imports");
-        if (!functionIsValueEligible(info)) return self.fail(SemanticError.InvalidFunctionValue, name, "this function can't be used as a value: array, struct/enum, or function-typed parameters/return aren't supported for function values");
+        if (!functionIsValueEligible(info)) return self.fail(SemanticError.InvalidFunctionValue, name, "this function can't be used as a value: array or function-typed parameters/return aren't supported for function values");
         const idx = try self.chunk.addConstant(self.allocator, .{ .function = .{ .index = info.index, .name = info.name } });
         _ = try self.chunk.emitWithOperand(self.allocator, .push_const, idx);
     }
@@ -6854,6 +6872,61 @@ test "a bare reference to a function with an array parameter, with no expected f
         \\}
         \\print sum
     , SemanticError.InvalidFunctionValue);
+}
+
+test "a function type can name structs, and its call result keeps the struct type" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\struct Point { int x }
+        \\func shift(Point p, int by) -> Point { return Point{x: p.x + by} }
+        \\func apply(func(Point, int) Point f, Point p) -> int { return f(p, 2).x }
+        \\print apply(shift, Point{x: 1})
+    , &buf);
+    try std.testing.expectEqualStrings("3\n", output);
+}
+
+test "function types naming different structs don't match" {
+    const allocator = std.testing.allocator;
+    try expectCompileError(allocator,
+        \\struct A { int x }
+        \\struct B { int x }
+        \\func f(A a) -> A { return a }
+        \\func(B) A g := f
+    , SemanticError.TypeMismatch);
+    try expectCompileError(allocator,
+        \\struct A { int x }
+        \\struct B { int x }
+        \\func f(A a) -> A { return a }
+        \\func(A) B g := f
+    , SemanticError.TypeMismatch);
+    try expectCompileError(allocator,
+        \\struct A { int x }
+        \\struct B { int x }
+        \\func f(A a) -> A { return a }
+        \\func(A) A g := f
+        \\B b
+        \\g(b)
+    , SemanticError.TypeMismatch);
+}
+
+test "a function type naming an undeclared type is a compile error" {
+    const allocator = std.testing.allocator;
+    try expectCompileError(allocator, "func use(func(Nope) int f) -> int { return 0 }\n", SemanticError.UndefinedType);
+}
+
+test "calling a func-typed local that holds something else is a catchable TypeMismatch" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\func two(int a, int b) -> int { return a + b }
+        \\list held := [3, "text", two]
+        \\for i in 0..3 {
+        \\    func(int) int f := held[i]
+        \\    try { print f(1) } catch e { print e.error }
+        \\}
+    , &buf);
+    try std.testing.expectEqualStrings("TypeMismatch\nTypeMismatch\nTypeMismatch\n", output);
 }
 
 test "a function-typed local without an initializer is a compile error" {

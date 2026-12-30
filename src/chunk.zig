@@ -90,9 +90,9 @@ pub const OpCode = enum(u8) {
     call,
     // Calls through a `Value.function` popped off the stack rather than a
     // compile-time function-table index (GRAMMAR.bnf design note 3ad) — a
-    // named-function-value callback, never a closure. No operand: unlike
-    // CALL, the callee's function-table index is only known at runtime,
-    // sitting on top of the already-pushed arguments. Otherwise identical
+    // named-function-value callback, never a closure. The operand is the
+    // number of arguments pushed, checked against the callee's arity, since
+    // the callee is only known at runtime. Otherwise identical
     // to CALL (same frame setup, same arity/return_width sourced from
     // `Program.functions[index]`, ISA.bnf section 6).
     call_value,
@@ -414,7 +414,7 @@ pub const Chunk = struct {
                     try writer.print(" slot={d} len={d}\n", .{ idx.slot, idx.length });
                 },
                 .jump, .jump_if_false, .jump_if_false_pop, .push_handler => try writer.print(" -> {d}\n", .{instr.operand}),
-                .call, .make_list, .make_map, .make_struct, .field_get, .field_set => try writer.print(" #{d}\n", .{instr.operand}),
+                .call, .call_value, .make_list, .make_map, .make_struct, .field_get, .field_set => try writer.print(" #{d}\n", .{instr.operand}),
                 .open => {
                     const mode: value_mod.OpenMode = @enumFromInt(instr.operand);
                     try writer.print(" {s}\n", .{mode.name()});
@@ -617,19 +617,19 @@ test "disassemble renders call and ret" {
     try std.testing.expectEqualStrings("0000 call #3\n0001 ret\n", writer.buffered());
 }
 
-test "disassemble renders call_value with no operand" {
+test "disassemble renders call_value with its argument count" {
     const allocator = std.testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(allocator);
 
     _ = try chunk.emitWithOperand(allocator, .load_local, 0);
-    _ = try chunk.emit(allocator, .call_value);
+    _ = try chunk.emitWithOperand(allocator, .call_value, 1);
 
     var buf: [128]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
     try chunk.disassemble(&writer);
 
-    try std.testing.expectEqualStrings("0000 load_local slot=0\n0001 call_value\n", writer.buffered());
+    try std.testing.expectEqualStrings("0000 load_local slot=0\n0001 call_value #1\n", writer.buffered());
 }
 
 test "packIndexOperand/unpackIndexOperand round-trip slot and length" {

@@ -2536,7 +2536,13 @@ pub const Vm = struct {
             .call_value => {
                 if (ex.frame_count >= frames_max) return RuntimeError.CallStackOverflow;
                 const fn_value = try self.pop();
+                // A map/list element can put any value in a func-typed local.
+                if (fn_value != .function) {
+                    fn_value.decref(self.allocator);
+                    return RuntimeError.TypeMismatch;
+                }
                 const func = &ex.program.functions[fn_value.function.index];
+                if (func.arity != instr.operand) return RuntimeError.TypeMismatch;
                 ex.frames[ex.frame_count] = .{ .chunk = ex.chunk, .ip = ex.ip, .bp = ex.bp, .return_width = ex.return_width };
                 ex.frame_count += 1;
                 ex.bp = self.sp - func.arity;
