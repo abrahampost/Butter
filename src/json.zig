@@ -15,6 +15,10 @@ const value_mod = @import("value.zig");
 const Value = value_mod.Value;
 const Object = value_mod.Object;
 
+/// How many lists/maps may nest. Conversion and freeing both recurse on the
+/// native stack, which hostile input could otherwise exhaust.
+const max_depth = 128;
+
 pub const JsonError = error{JsonParseFailed} || std.mem.Allocator.Error;
 
 /// Parses `bytes` as a JSON document and returns the equivalent Butter
@@ -31,7 +35,7 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) JsonError!Value {
         else => return error.JsonParseFailed,
     };
     defer parsed.deinit();
-    return convert(allocator, parsed.value);
+    return convert(allocator, parsed.value, 0);
 }
 
 pub const StringifyError = error{Unstringifiable} || std.mem.Allocator.Error;
@@ -119,7 +123,9 @@ fn write(v: Value, writer: *std.Io.Writer) (std.Io.Writer.Error || error{Unstrin
     }
 }
 
-fn convert(allocator: std.mem.Allocator, v: std.json.Value) JsonError!Value {
+/// `depth` is how many lists/maps already enclose `v`.
+fn convert(allocator: std.mem.Allocator, v: std.json.Value, depth: usize) JsonError!Value {
+    if ((v == .array or v == .object) and depth == max_depth) return error.JsonParseFailed;
     switch (v) {
         .null => return .null_value,
         .bool => |b| return .{ .boolean = b },
@@ -141,7 +147,7 @@ fn convert(allocator: std.mem.Allocator, v: std.json.Value) JsonError!Value {
                 list.deinit(allocator);
             }
             for (arr.items) |item| {
-                try list.append(allocator, try convert(allocator, item));
+                try list.append(allocator, try convert(allocator, item, depth + 1));
             }
             const obj = try Object.create(allocator, .{ .list = list });
             return .{ .object = obj };
@@ -151,7 +157,7 @@ fn convert(allocator: std.mem.Allocator, v: std.json.Value) JsonError!Value {
             errdefer (Value{ .object = obj }).decref(allocator);
             var it = o.iterator();
             while (it.next()) |entry| {
-                const converted = try convert(allocator, entry.value_ptr.*);
+                const converted = try convert(allocator, entry.value_ptr.*, depth + 1);
                 errdefer converted.decref(allocator);
                 try obj.mapSet(allocator, entry.key_ptr.*, converted);
             }
@@ -176,6 +182,14 @@ test "parse converts each JSON scalar kind" {
     const n = try parse(allocator, "null");
     defer n.decref(allocator);
     try std.testing.expect(n == .null_value);
+}
+
+test "parse accepts nesting up to the limit and rejects anything deeper" {
+    const allocator = std.testing.allocator;
+    const ok = try parse(allocator, "[" ** max_depth ++ "]" ** max_depth);
+    ok.decref(allocator);
+    try std.testing.expectError(error.JsonParseFailed, parse(allocator, "[" ** (max_depth + 1) ++ "]" ** (max_depth + 1)));
+    try std.testing.expectError(error.JsonParseFailed, parse(allocator, "[" ** 100_000 ++ "]" ** 100_000));
 }
 
 test "parse converts a JSON string into a heap-owned string value" {

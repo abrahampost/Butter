@@ -1318,12 +1318,37 @@ pub const Vm = struct {
     /// buffer `ref` points at into `io_buffer` as raw bytes, checking each
     /// one actually names a byte.
     fn gatherBytes(self: *Vm, ref: value_mod.ArrayRef, len: usize) RuntimeError!void {
-        for (0..len) |i| {
-            const element = self.stack[ref.base + i];
+        try toBytes(self.stack[ref.base..][0..len], self.io_buffer[0..len]);
+    }
+
+    fn toBytes(elements: []const Value, out: []u8) RuntimeError!void {
+        for (elements, out) |element, *byte| {
             if (element != .int) return RuntimeError.TypeMismatch;
             if (element.int < 0 or element.int > 255) return RuntimeError.ByteOutOfRange;
-            self.io_buffer[i] = @intCast(element.int);
+            byte.* = @intCast(element.int);
         }
+    }
+
+    /// Parses the first `count` bytes of `buffer`, an array or a list.
+    noinline fn parseJson(self: *Vm, buffer: Value, count: Value) (RuntimeError || std.mem.Allocator.Error)!Value {
+        const elements: []const Value = switch (buffer) {
+            .array_ref => |ref| blk: {
+                try checkBufferRange(ref);
+                break :blk self.stack[ref.base..][0..ref.len];
+            },
+            .object => |o| if (o.payload == .list) o.payload.list.items else return RuntimeError.TypeMismatch,
+            else => return RuntimeError.TypeMismatch,
+        };
+        if (count != .int) return RuntimeError.TypeMismatch;
+        if (count.int < 0 or count.int > elements.len) return RuntimeError.IndexOutOfBounds;
+
+        const bytes = try self.allocator.alloc(u8, @intCast(count.int));
+        defer self.allocator.free(bytes);
+        try toBytes(elements[0..bytes.len], bytes);
+        return json_mod.parse(self.allocator, bytes) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.JsonParseFailed => self.failFile(RuntimeError.JsonParseFailed, "json", "", "malformed JSON input"),
+        };
     }
 
     /// Decrefs every value still live on the stack, across every active
@@ -2006,27 +2031,11 @@ pub const Vm = struct {
             // ---- JSON (ISA.bnf section 12) ----
 
             .json_parse => {
-                const count_val = try self.pop();
-                const ref_val = try self.pop();
-                if (count_val != .int or ref_val != .array_ref) {
-                    // Past this check neither can be a heap object, so this
-                    // is the only path that has to release them — same
-                    // reasoning as LOAD_INDEX above.
-                    count_val.decref(self.allocator);
-                    ref_val.decref(self.allocator);
-                    return RuntimeError.TypeMismatch;
-                }
-                const ref = ref_val.array_ref;
-                try checkBufferRange(ref);
-                if (count_val.int < 0 or count_val.int > ref.len) return RuntimeError.IndexOutOfBounds;
-                const n: usize = @intCast(count_val.int);
-
-                try self.gatherBytes(ref, n);
-                const result = json_mod.parse(self.allocator, self.io_buffer[0..n]) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.JsonParseFailed => return self.failFile(RuntimeError.JsonParseFailed, "json", "", "malformed JSON input"),
-                };
-                try self.push(result);
+                const count = try self.pop();
+                const buffer = try self.pop();
+                defer count.decref(self.allocator);
+                defer buffer.decref(self.allocator);
+                try self.push(try self.parseJson(buffer, count));
             },
 
             .json_stringify => {

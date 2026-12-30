@@ -2007,7 +2007,12 @@ pub const Compiler = struct {
                 _ = try self.chunk.emit(self.allocator, .map_keys);
             },
             .json_parse => |j| {
-                try self.emitArrayRef(j.buffer, SemanticError.NotAnArray, "json's buffer must be an array");
+                const local = self.resolveLocal(j.buffer);
+                if (local != null and local.?.array == null and local.?.value_type == .list) {
+                    _ = try self.chunk.emitWithOperand(self.allocator, .load_local, local.?.slot);
+                } else {
+                    try self.emitArrayRef(j.buffer, SemanticError.NotAnArray, "json's buffer must be an array or a list");
+                }
                 try self.compileExpr(j.count);
                 _ = try self.chunk.emit(self.allocator, .json_parse);
             },
@@ -5498,6 +5503,35 @@ test "json(...) parses stdin bytes into a map/list tree" {
         \\{"name": "Ada", "tags": ["math", "logic"]}
     , &out_buf, &err_buf);
     try std.testing.expectEqualStrings("Ada\n2\nmath\nfalse\n", result.out);
+}
+
+test "json(...) parses a list of bytes larger than any array can be" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\list bytes := [ord("[")]
+        \\for i in 0..5000 { push(bytes, ord("7")) 
+        \\    push(bytes, ord(",")) }
+        \\push(bytes, ord("8"))
+        \\push(bytes, ord("]"))
+        \\list doc := json(bytes, len(bytes))
+        \\print len(doc)
+        \\print doc[5000]
+    , &buf);
+    try std.testing.expectEqualStrings("5001\n8\n", output);
+}
+
+test "json(...) on a list checks each element and the count" {
+    const allocator = std.testing.allocator;
+    var buf: [128]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\list bad := ["a", 256]
+        \\try { print json(bad, 1) } catch e { print e.error }
+        \\delete(bad, 0)
+        \\try { print json(bad, 1) } catch e { print e.error }
+        \\try { print json(bad, 2) } catch e { print e.error }
+    , &buf);
+    try std.testing.expectEqualStrings("TypeMismatch\nByteOutOfRange\nIndexOutOfBounds\n", output);
 }
 
 test "json(...) on malformed input is a runtime error" {

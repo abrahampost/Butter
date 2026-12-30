@@ -1552,13 +1552,14 @@ pub const Parser = struct {
 
     /// <json-expr> ::= 'json' '(' IDENTIFIER ',' <expression> ')'
     ///
-    /// The buffer is a bare identifier, the same restriction `read`'s
-    /// destination and `write`'s buffer form have and for the same reason:
-    /// arrays still aren't first-class (GRAMMAR.bnf design note 3e).
+    /// The buffer is a bare identifier naming an array or a list, the same
+    /// restriction `read`'s destination and `write`'s buffer form have and
+    /// for the same reason: arrays aren't first-class (GRAMMAR.bnf design
+    /// note 3e).
     fn jsonExpr(self: *Parser) Error!*ast.Expr {
         _ = self.advance(); // 'json'
         _ = try self.expect(.lparen, "expected '(' after 'json'");
-        const name_tok = try self.expect(.identifier, "expected a buffer (array) name to parse");
+        const name_tok = try self.expect(.identifier, "expected a buffer (array or list) name to parse");
         _ = try self.expect(.comma, "expected ',' after the buffer name");
         const count = try self.expression();
         _ = try self.expect(.rparen, "expected ')' after the byte count");
