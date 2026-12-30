@@ -883,7 +883,7 @@ pub const Vm = struct {
     /// freeing the slot either way — a flush failure still closes the file
     /// and clears the slot, so a failed close can never leave the table
     /// holding a handle the program can't get rid of.
-    fn closeSlot(self: *Vm, slot: usize) RuntimeError!void {
+    noinline fn closeSlot(self: *Vm, slot: usize) RuntimeError!void {
         const entry = &(self.streams[slot] orelse return);
         var flush_error: ?[]const u8 = null;
         switch (entry.handle) {
@@ -926,14 +926,16 @@ pub const Vm = struct {
 
     /// `err` with a socket's own cause attached, or unchanged for any other
     /// stream.
-    fn streamFailure(self: *Vm, stream: value_mod.Stream, operation: []const u8, err: RuntimeError) RuntimeError {
+    noinline fn streamFailure(self: *Vm, stream: value_mod.Stream, operation: []const u8, err: RuntimeError) RuntimeError {
         if (stream != .file) return err;
         const entry = try self.streamEntry(stream.file);
         if (entry.handle != .connection) return err;
         return self.failSocket(err, operation, entry.handle.connection.err orelse return err);
     }
 
-    fn openListener(self: *Vm, host: Host, address: []const u8, port: i64) RuntimeError!Value {
+    // The socket functions are `noinline` to keep their large locals out of
+    // `step`'s stack frame, which every instruction pays for.
+    noinline fn openListener(self: *Vm, host: Host, address: []const u8, port: i64) RuntimeError!Value {
         var where_buf: [diagnostic_path_max]u8 = undefined;
         const where = std.fmt.bufPrint(&where_buf, "{s}:{d}", .{ address, port }) catch address;
         const io = host.net orelse return self.failFile(RuntimeError.NetworkUnavailable, "listen", where, "this program was run without network access");
@@ -943,7 +945,7 @@ pub const Vm = struct {
         return .{ .stream = .{ .file = @intCast(slot) } };
     }
 
-    fn acceptConnection(self: *Vm, host: Host, stream: value_mod.Stream, timeout: i64) !Value {
+    noinline fn acceptConnection(self: *Vm, host: Host, stream: value_mod.Stream, timeout: i64) !Value {
         const entry = if (stream == .file) try self.streamEntry(stream.file) else null;
         if (entry == null or entry.?.handle != .listener) return self.failFile(RuntimeError.AcceptFailed, "accept", "", "this stream did not come from listen");
         const timeout_ms = net_mod.parseTimeout(timeout) catch |err| return self.failFile(RuntimeError.AcceptFailed, "accept", "", @errorName(err));
@@ -957,7 +959,7 @@ pub const Vm = struct {
         return self.addConnection(slot, entry.?.io, socket, timeout_ms);
     }
 
-    fn openConnection(self: *Vm, host: Host, address: []const u8, port: i64, timeout: i64) RuntimeError!Value {
+    noinline fn openConnection(self: *Vm, host: Host, address: []const u8, port: i64, timeout: i64) RuntimeError!Value {
         var where_buf: [diagnostic_path_max]u8 = undefined;
         const where = std.fmt.bufPrint(&where_buf, "{s}:{d}", .{ address, port }) catch address;
         const io = host.net orelse return self.failFile(RuntimeError.NetworkUnavailable, "connect", where, "this program was run without network access");
