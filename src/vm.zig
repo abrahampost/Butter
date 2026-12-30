@@ -166,17 +166,17 @@ const stack_max = 1024;
 const frames_max = 256;
 
 /// How many `try` blocks may be active at once (ISA.bnf section 14). Fixed,
-/// like `frames_max` and `max_open_files`, because the VM has no allocator
+/// like `frames_max` and `max_open_streams`, because the VM has no allocator
 /// at run time. It has to be a RUNTIME limit rather than a compile-time one
 /// even though `try` nesting is lexical: a function containing a `try` can
 /// be called from inside another one's guarded block, recursively, so the
 /// depth a program actually reaches isn't visible in any one chunk.
 const max_handlers = 64;
 
-/// How many files a program may have open at once, and how much buffering
-/// each gets. Both are fixed because the VM has no allocator at run time
+/// How many streams a program may have open at once, and how much buffering
+/// each file gets. Both are fixed because the VM has no allocator at run time
 /// (ISA.bnf section 2) — the whole table is part of the `Vm` struct.
-const max_open_files = 8;
+const max_open_streams = 8;
 const file_buffer_size = 512;
 
 /// Longest path or host an error reports; anything longer is cut off.
@@ -302,19 +302,19 @@ pub const Diagnostic = struct {
     cause: []const u8,
 };
 
-/// One entry in the VM's open-file table. `handle` holds a reader or a
-/// writer but never both: a file is opened in exactly one direction, so the
-/// other would only ever be an unused (and misleading) way to reach the
-/// same file.
+/// One entry in the VM's open-stream table. `handle` holds a file reader or
+/// a file writer but never both: a file is opened in exactly one direction,
+/// so the other would only ever be an unused (and misleading) way to reach
+/// the same file. `io` is whichever one opened the stream, so closing it
+/// needs nothing from the `Host`.
 ///
 /// `buffer` is owned by this entry and borrowed by whichever handle is
 /// active, which is why `openFile` fills the table slot in first and only
 /// then points the handle at `&slot.buffer` — the handle must reference the
 /// buffer's final address. That also means a `Vm` must not be moved while
 /// it has files open; nothing does, since `run` operates through `*Vm`.
-const OpenFile = struct {
-    file: std.Io.File,
-    mode: value_mod.OpenMode,
+const OpenStream = struct {
+    io: std.Io,
     handle: Handle,
     buffer: [file_buffer_size]u8 = undefined,
 
@@ -403,11 +403,11 @@ pub const Vm = struct {
     stack: [stack_max]Value = undefined,
     sp: usize = 0,
     io_buffer: [stack_max]u8 = undefined,
-    /// The open-file table a `Value.stream`'s `file` payload indexes into.
+    /// The open-stream table a `Value.stream`'s `file` payload indexes into.
     /// A `null` slot is a free one; `close` sets a slot back to null, which
     /// is what turns "using a closed file" into `RuntimeError.StreamClosed`
     /// rather than a stale handle.
-    files: [max_open_files]?OpenFile = @splat(null),
+    streams: [max_open_streams]?OpenStream = @splat(null),
     /// Detail for the last file error raised, since a Zig error value can't
     /// carry a payload. Set only on the errors documented to have one.
     diagnostic: ?Diagnostic = null,
@@ -441,7 +441,7 @@ pub const Vm = struct {
     /// `init`/`run` — a program that never calls `random` never touches
     /// `Host.clock`/`rng_seed` at all, and re-seeding per call would make
     /// `rng_seed` produce the SAME value every time instead of a sequence.
-    /// `undefined` until `prng_seeded` is true, mirroring `OpenFile`'s own
+    /// `undefined` until `prng_seeded` is true, mirroring `OpenStream`'s own
     /// "the table slot is what's live, not this field" shape.
     prng: std.Random.DefaultPrng = undefined,
     prng_seeded: bool = false,
@@ -803,6 +803,13 @@ pub const Vm = struct {
         return self.prng.random();
     }
 
+    fn freeSlot(self: *Vm, operation: []const u8, path: []const u8) RuntimeError!usize {
+        for (&self.streams, 0..) |*entry, i| {
+            if (entry.* == null) return i;
+        }
+        return self.failFile(RuntimeError.TooManyOpenFiles, operation, path, "the open-file table is full");
+    }
+
     /// Opens `path` and records it in the first free table slot, returning
     /// the stream value naming that slot. Slots are reused after `close`, so
     /// a long-running program is limited by how many files it has open at
@@ -810,9 +817,7 @@ pub const Vm = struct {
     fn openFile(self: *Vm, host: Host, path: []const u8, mode: value_mod.OpenMode) RuntimeError!Value {
         const fs = host.fs orelse return self.failFile(RuntimeError.FilesUnavailable, "open", path, "this program was run without filesystem access");
 
-        const slot = for (&self.files, 0..) |*entry, i| {
-            if (entry.* == null) break i;
-        } else return self.failFile(RuntimeError.TooManyOpenFiles, "open", path, "the open-file table is full");
+        const slot = try self.freeSlot("open", path);
 
         const file = switch (mode) {
             .read => fs.dir.openFile(fs.io, path, .{ .mode = .read_only, .allow_directory = false }),
@@ -832,9 +837,9 @@ pub const Vm = struct {
         } catch |err| return self.failFile(RuntimeError.FileOpenFailed, "open", path, @errorName(err));
 
         // The slot has to hold the entry before the handle is built, so the
-        // handle can borrow the buffer at its final address (see `OpenFile`).
-        self.files[slot] = .{ .file = file, .mode = mode, .handle = undefined };
-        const entry = &self.files[slot].?;
+        // handle can borrow the buffer at its final address (see `OpenStream`).
+        self.streams[slot] = .{ .io = fs.io, .handle = undefined };
+        const entry = &self.streams[slot].?;
         entry.handle = switch (mode) {
             .read => .{ .reading = .init(file, fs.io, &entry.buffer) },
             .write, .append => .{ .writing = .init(file, fs.io, &entry.buffer) },
@@ -844,11 +849,11 @@ pub const Vm = struct {
         // which is the only difference between the two writable modes.
         if (mode == .append) {
             const stat = file.stat(fs.io) catch |err| {
-                self.closeSlot(fs, slot) catch {};
+                self.closeSlot(slot) catch {};
                 return self.failFile(RuntimeError.FileOpenFailed, "open", path, @errorName(err));
             };
             entry.handle.writing.seekTo(stat.size) catch |err| {
-                self.closeSlot(fs, slot) catch {};
+                self.closeSlot(slot) catch {};
                 return self.failFile(RuntimeError.FileOpenFailed, "open", path, @errorName(err));
             };
         }
@@ -856,35 +861,36 @@ pub const Vm = struct {
         return .{ .stream = .{ .file = @intCast(slot) } };
     }
 
-    /// Flushes (if it was open for writing) and closes the file in `slot`,
+    /// Flushes (if it was open for writing) and closes the stream in `slot`,
     /// freeing the slot either way — a flush failure still closes the file
     /// and clears the slot, so a failed close can never leave the table
     /// holding a handle the program can't get rid of.
-    fn closeSlot(self: *Vm, fs: Host.Fs, slot: usize) RuntimeError!void {
-        const entry = &(self.files[slot] orelse return);
+    fn closeSlot(self: *Vm, slot: usize) RuntimeError!void {
+        const entry = &(self.streams[slot] orelse return);
         var flush_error: ?[]const u8 = null;
         switch (entry.handle) {
-            .writing => |*w| w.interface.flush() catch |err| {
-                flush_error = @errorName(err);
+            .writing => |*w| {
+                w.interface.flush() catch |err| {
+                    flush_error = @errorName(err);
+                };
+                w.file.close(entry.io);
             },
-            .reading => {},
+            .reading => |*r| r.file.close(entry.io),
         }
-        entry.file.close(fs.io);
-        self.files[slot] = null;
+        self.streams[slot] = null;
 
         if (flush_error) |cause| {
             return self.failFile(RuntimeError.FileCloseFailed, "close", "", cause);
         }
     }
 
-    /// Closes every still-open file, propagating the first flush failure.
+    /// Closes every still-open stream, propagating the first flush failure.
     /// Called on the way out of `run` so buffered writes always reach disk
     /// even when the program didn't `close` its files itself.
-    fn closeAllFiles(self: *Vm, host: Host) RuntimeError!void {
-        const fs = host.fs orelse return;
+    fn closeAllStreams(self: *Vm) RuntimeError!void {
         var first_error: ?RuntimeError = null;
-        for (0..self.files.len) |slot| {
-            self.closeSlot(fs, slot) catch |err| {
+        for (0..self.streams.len) |slot| {
+            self.closeSlot(slot) catch |err| {
                 if (first_error == null) first_error = err;
             };
         }
@@ -1094,7 +1100,7 @@ pub const Vm = struct {
                 .stdout, .stderr => RuntimeError.StreamNotReadable,
             },
             .file => |slot| {
-                const entry = try self.fileEntry(slot);
+                const entry = try self.streamEntry(slot);
                 return switch (entry.handle) {
                     .reading => |*r| &r.interface,
                     .writing => RuntimeError.StreamNotReadable,
@@ -1114,7 +1120,7 @@ pub const Vm = struct {
                 .stdin => RuntimeError.StreamNotWritable,
             },
             .file => |slot| {
-                const entry = try self.fileEntry(slot);
+                const entry = try self.streamEntry(slot);
                 return switch (entry.handle) {
                     .writing => |*w| &w.interface,
                     .reading => RuntimeError.StreamNotWritable,
@@ -1123,9 +1129,9 @@ pub const Vm = struct {
         }
     }
 
-    fn fileEntry(self: *Vm, slot: u32) RuntimeError!*OpenFile {
-        if (slot >= self.files.len) return RuntimeError.StreamClosed;
-        return &(self.files[slot] orelse return RuntimeError.StreamClosed);
+    fn streamEntry(self: *Vm, slot: u32) RuntimeError!*OpenStream {
+        if (slot >= self.streams.len) return RuntimeError.StreamClosed;
+        return &(self.streams[slot] orelse return RuntimeError.StreamClosed);
     }
 
     fn popStream(self: *Vm) RuntimeError!value_mod.Stream {
@@ -1237,7 +1243,7 @@ pub const Vm = struct {
     /// Decrefs every value still live on the stack, across every active
     /// frame at once (the physical stack is one flat array regardless of
     /// how many call frames are on it). Needed on the way out of `run` for
-    /// the same reason `closeAllFiles` is: top-level code (frame 0) never
+    /// the same reason `closeAllStreams` is: top-level code (frame 0) never
     /// runs a RET of its own, so without this its own locals — and any
     /// function frame still active when an error propagates — would never
     /// get decreffed at all (ISA.bnf section 11).
@@ -1258,7 +1264,7 @@ pub const Vm = struct {
     /// lost just because the program forgot to `close`.
     pub fn run(self: *Vm, program: *const chunk_mod.Program, host: Host) !void {
         errdefer {
-            self.closeAllFiles(host) catch {};
+            self.closeAllStreams() catch {};
             self.decrefStack();
         }
 
@@ -2551,9 +2557,8 @@ pub const Vm = struct {
                 switch (stream) {
                     .standard => return RuntimeError.CannotCloseStandardStream,
                     .file => |slot| {
-                        _ = try self.fileEntry(slot); // StreamClosed if it isn't open
-                        const fs = host.fs orelse return RuntimeError.FilesUnavailable;
-                        try self.closeSlot(fs, slot);
+                        _ = try self.streamEntry(slot); // StreamClosed if it isn't open
+                        try self.closeSlot(slot);
                     },
                 }
             },
@@ -2564,7 +2569,7 @@ pub const Vm = struct {
             // requested code is stashed on `self.exit_code` first so
             // `run`'s caller can propagate it. Reachable from anywhere,
             // including mid-function or several call frames deep:
-            // `decrefStack`/`closeAllFiles` already handle that exact
+            // `decrefStack`/`closeAllStreams` already handle that exact
             // shape (see their own doc comments), since a RuntimeError
             // unwinding through an active frame needs the same cleanup.
             .exit => {
@@ -2577,7 +2582,7 @@ pub const Vm = struct {
                     return RuntimeError.TypeMismatch;
                 }
                 if (code_val.int < 0 or code_val.int > 255) return RuntimeError.InvalidExitCode;
-                try self.closeAllFiles(host);
+                try self.closeAllStreams();
                 self.decrefStack();
                 self.exit_code = @intCast(code_val.int);
                 return .halted;
@@ -2619,7 +2624,7 @@ pub const Vm = struct {
             // decrefStack is only called again, directly, on the
             // ordinary success path, where the errdefer never fires.
             .halt => {
-                try self.closeAllFiles(host);
+                try self.closeAllStreams();
                 self.decrefStack();
                 return .halted;
             },
@@ -3837,7 +3842,7 @@ test "a file slot beyond the table's size is the same clean error" {
     var chunk: Chunk = .{};
     defer chunk.deinit(allocator);
 
-    const bogus = try chunk.addConstant(allocator, .{ .stream = .{ .file = max_open_files + 1 } });
+    const bogus = try chunk.addConstant(allocator, .{ .stream = .{ .file = max_open_streams + 1 } });
     _ = try chunk.emitWithOperand(allocator, .push_const, bogus);
     _ = try chunk.emit(allocator, .close);
     _ = try chunk.emit(allocator, .halt);
