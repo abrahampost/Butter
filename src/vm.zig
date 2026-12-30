@@ -179,6 +179,9 @@ const max_handlers = 64;
 const max_open_files = 8;
 const file_buffer_size = 512;
 
+/// Longest path or host an error reports; anything longer is cut off.
+const diagnostic_path_max = 1024;
+
 /// Everything outside the VM that a running program can reach (ISA.bnf
 /// sections 9 and 10). Every field is injected rather than reached for
 /// directly, which is what lets tests drive real I/O against in-memory
@@ -291,9 +294,8 @@ pub const Host = struct {
 };
 
 /// Which file, doing what, and why it failed — the detail `RuntimeError`'s
-/// bare tag can't carry. Every field is a borrowed or static string (a path
-/// comes from a chunk's constant pool, a cause from `@errorName`), so this
-/// needs no allocation, consistent with the rest of the VM.
+/// bare tag can't carry. `operation` and `cause` are static strings and
+/// `path` points into `Vm.diagnostic_path`, so this needs no allocation.
 pub const Diagnostic = struct {
     operation: []const u8,
     path: []const u8,
@@ -409,6 +411,8 @@ pub const Vm = struct {
     /// Detail for the last file error raised, since a Zig error value can't
     /// carry a payload. Set only on the errors documented to have one.
     diagnostic: ?Diagnostic = null,
+    /// Backs `diagnostic.path`, so it outlives the operand it was copied from.
+    diagnostic_path: [diagnostic_path_max]u8 = undefined,
     /// The value a `throw <expr>` (design note 3u) was carrying when it
     /// reached the top with no enclosing `try` to catch it — set by the
     /// THROW opcode right before it returns `RuntimeError.UncaughtThrow`,
@@ -767,7 +771,9 @@ pub const Vm = struct {
     }
 
     fn failFile(self: *Vm, comptime err: RuntimeError, operation: []const u8, path: []const u8, cause: []const u8) RuntimeError {
-        self.diagnostic = .{ .operation = operation, .path = path, .cause = cause };
+        const kept = self.diagnostic_path[0..@min(path.len, diagnostic_path_max)];
+        @memcpy(kept, path[0..kept.len]);
+        self.diagnostic = .{ .operation = operation, .path = kept, .cause = cause };
         return err;
     }
 

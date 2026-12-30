@@ -5013,6 +5013,24 @@ test "listDir(...) lists a directory's own entries, order aside" {
     try std.testing.expectEqualStrings("2\ntrue\ntrue\n", result.out);
 }
 
+test "an error keeps a path the program computed" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var out_buf: [128]u8 = undefined;
+    var err_buf: [64]u8 = undefined;
+    const result = try runProgramWithFs(allocator,
+        \\string name := "missing"
+        \\try {
+        \\    int f := open(name + ".txt", read)
+        \\} catch e {
+        \\    print e.path
+        \\    print e.message
+        \\}
+    , tmp.dir, &out_buf, &err_buf);
+    try std.testing.expectEqualStrings("missing.txt\nopen 'missing.txt': FileNotFound\n", result.out);
+}
+
 test "listDir(...) on a missing or non-directory path is ListDirFailed" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
