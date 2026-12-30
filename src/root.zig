@@ -15,6 +15,7 @@ pub const peephole = @import("peephole.zig");
 pub const module = @import("module.zig");
 pub const stdlib = @import("stdlib.zig");
 pub const json = @import("json.zig");
+pub const net = @import("net.zig");
 
 test {
     std.testing.refAllDecls(@This());
