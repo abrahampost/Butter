@@ -210,6 +210,8 @@ pub fn main(init: std.process.Init) !void {
         // granted here for the same reason. An embedder that wants a
         // sandboxed program simply passes no `process` at all.
         .process = .{ .io = init.io, .dir = std.Io.Dir.cwd() },
+        // Network access for `listen`/`connect`, granted like `fs` above.
+        .net = init.io,
         // Clock/entropy access for `now()`/`random()` — an unconditional
         // grant, the same as `fs`/`process` above and for the same reason:
         // an embedder that wants a sandboxed program simply passes no

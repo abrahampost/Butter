@@ -68,6 +68,9 @@ pub const TokenType = enum {
     kw_join,
     kw_break,
     kw_continue,
+    kw_listen,
+    kw_accept,
+    kw_connect,
 
     // Operators and punctuation
     plus,
@@ -159,6 +162,9 @@ const keywords = std.StaticStringMap(TokenType).initComptime(.{
     .{ "join", .kw_join },
     .{ "break", .kw_break },
     .{ "continue", .kw_continue },
+    .{ "listen", .kw_listen },
+    .{ "accept", .kw_accept },
+    .{ "connect", .kw_connect },
 });
 
 pub const Token = struct {
@@ -822,6 +828,12 @@ test "'exit' is recognized as a keyword" {
 
 test "'throw' is recognized as a keyword" {
     try expectTokenTypes("throw throwx", &.{ .kw_throw, .identifier, .eof });
+}
+
+test "'listen', 'accept' and 'connect' are recognized as keywords" {
+    try expectTokenTypes("listen accept connect listener accepted", &.{
+        .kw_listen, .kw_accept, .kw_connect, .identifier, .identifier, .eof,
+    });
 }
 
 test "'exec' is recognized as a keyword" {

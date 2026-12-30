@@ -206,6 +206,13 @@ pub const OpCode = enum(u8) {
     // list are ordinary popped `Value`s, not compile-time constants.
     exec,
 
+    // TCP sockets (ISA.bnf section 24, GRAMMAR.bnf design note 3ah). No
+    // operand: every argument is a popped `Value`, with the compiler pushing
+    // a default for each one the source omits.
+    listen,
+    accept,
+    connect,
+
     // Time and randomness (ISA.bnf section 18, GRAMMAR.bnf design note 3y).
     // No operand for any of the three: like GET_ENV, the wall clock and the
     // RNG both live on the Host passed to `Vm.run`, not the chunk. RANDOM_RANGE

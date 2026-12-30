@@ -1,0 +1,103 @@
+import "string.std.butter"
+
+# One program plays both sides: the OS queues a connection until `accept`
+# takes it, so no second process is needed. args[0] is a free port.
+func readText(int conn) -> string {
+    int[64] buf
+    int n := read(conn, buf)
+    list bytes
+    for i in 0..n {
+        push(bytes, chr(buf[i]))
+    }
+    return join(bytes, "")
+}
+
+int port := int(args[0])
+int server := listen(port)
+
+# Bytes cross both ways, including ones that aren't text.
+int client := connect("127.0.0.1", port)
+int conn := accept(server)
+write(client, "ping " + chr(0) + chr(255))
+close client
+string got := readText(conn)
+print "${len(got)} bytes, last is ${ord(got[6])}"
+print "after the peer closes: ${len(readText(conn))}"
+close conn
+
+# A read sends what was written first, so a request can wait for its reply.
+client := connect("127.0.0.1", port, 100)
+conn := accept(server, 100)
+write(client, "hello?")
+try {
+    readText(client)
+} catch e {
+    print "${e.error}: ${e.message}"
+}
+print readText(conn)
+try {
+    write(client, "too late")
+} catch e {
+    print "${e.error}: ${e.message}"
+}
+close client
+close conn
+
+# Closed connections give their slot back: more of these than fit at once.
+for i in 0..20 {
+    int a := connect("127.0.0.1", port)
+    int b := accept(server)
+    close a
+    close b
+}
+print "20 connections"
+
+# Misuse
+int[8] buf
+try {
+    read(server, buf)
+} catch e {
+    print e.error
+}
+try {
+    accept(stdin)
+} catch e {
+    print "${e.error}: ${e.message}"
+}
+try {
+    accept(server, -1)
+} catch e {
+    print "${e.error}: ${e.message}"
+}
+try {
+    listen(port)
+} catch e {
+    print "${e.error}: ${replace(e.path, args[0], "PORT")}"
+}
+try {
+    listen(70000)
+} catch e {
+    print "${e.error}: ${e.message}"
+}
+try {
+    listen("localhost", port)
+} catch e {
+    print e.error
+}
+close server
+try {
+    accept(server)
+} catch e {
+    print e.error
+}
+try {
+    connect("not a host", port, 5000)
+} catch e {
+    print "${e.error}: ${replace(e.message, args[0], "PORT")}"
+}
+
+# A port is free again once its listener closes. This one is left open for
+# the end of the program to close.
+int again := listen("127.0.0.1", port)
+client := connect("127.0.0.1", port)
+print "listening again"

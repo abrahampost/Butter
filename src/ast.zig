@@ -275,6 +275,15 @@ pub const Expr = union(enum) {
     /// `"stdout"`/`"stderr"`/`"exit_code"`. All operands are arbitrary
     /// expressions, so a computed command/argument list/input works.
     exec: Exec,
+    /// `listen(port)` / `listen(host, port)` (design note 3ah) — a stream
+    /// that `accept` takes clients from.
+    listen: Listen,
+    /// `accept(listener)` / `accept(listener, timeout_ms)` — waits for a
+    /// client and evaluates to a stream that is both readable and writable.
+    accept: Accept,
+    /// `connect(host, port)` / `connect(host, port, timeout_ms)` — the
+    /// client side of the same kind of stream.
+    connect: Connect,
     /// `now()` (design note 3y) — wall-clock time as a `float` of seconds
     /// since the Unix epoch, sub-second precision. Reads live `Host` state
     /// (NOW, ISA.bnf section 18); no operand, unlike `getenv`, since
@@ -491,6 +500,25 @@ pub const Expr = union(enum) {
         command: *Expr,
         args: *Expr,
         input: ?*Expr = null,
+    };
+
+    /// A null `host` means `"127.0.0.1"`.
+    pub const Listen = struct {
+        host: ?*Expr = null,
+        port: *Expr,
+    };
+
+    /// A null `timeout` means no limit.
+    pub const Accept = struct {
+        listener: *Expr,
+        timeout: ?*Expr = null,
+    };
+
+    /// A null `timeout` means no limit.
+    pub const Connect = struct {
+        host: *Expr,
+        port: *Expr,
+        timeout: ?*Expr = null,
     };
 
     /// `random(start, end)`'s two operands — both arbitrary expressions,
@@ -953,6 +981,35 @@ pub fn printExpr(writer: *std.Io.Writer, expr: *const Expr) std.Io.Writer.Error!
             if (x.input) |input| {
                 try writer.writeAll(" ");
                 try printExpr(writer, input);
+            }
+            try writer.writeAll(")");
+        },
+        .listen => |l| {
+            try writer.writeAll("(listen ");
+            if (l.host) |host| {
+                try printExpr(writer, host);
+                try writer.writeAll(" ");
+            }
+            try printExpr(writer, l.port);
+            try writer.writeAll(")");
+        },
+        .accept => |x| {
+            try writer.writeAll("(accept ");
+            try printExpr(writer, x.listener);
+            if (x.timeout) |timeout| {
+                try writer.writeAll(" ");
+                try printExpr(writer, timeout);
+            }
+            try writer.writeAll(")");
+        },
+        .connect => |x| {
+            try writer.writeAll("(connect ");
+            try printExpr(writer, x.host);
+            try writer.writeAll(" ");
+            try printExpr(writer, x.port);
+            if (x.timeout) |timeout| {
+                try writer.writeAll(" ");
+                try printExpr(writer, timeout);
             }
             try writer.writeAll(")");
         },

@@ -1,0 +1,15 @@
+7 bytes, last is 255
+after the peer closes: 0
+SocketTimeout: read: Timeout
+hello?
+SocketTimeout: write: Timeout
+20 connections
+StreamNotReadable
+AcceptFailed: accept: this stream did not come from listen
+AcceptFailed: accept: InvalidTimeout
+ListenFailed: 127.0.0.1:PORT
+ListenFailed: listen '127.0.0.1:70000': InvalidPort
+ListenFailed
+StreamClosed
+ConnectFailed: connect 'not a host:PORT': InvalidHostName
+listening again

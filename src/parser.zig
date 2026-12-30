@@ -1146,6 +1146,7 @@ pub const Parser = struct {
     ///         | <getenv-expr> | <hasenv-expr>
     ///         | <exists-expr> | <list-dir-expr> | <remove-expr> | <rename-expr>
     ///         | <exec-expr>
+    ///         | <listen-expr> | <accept-expr> | <connect-expr>
     ///         | <now-expr> | <random-expr>
     ///         | <ord-expr> | <chr-expr> | <join-expr>
     ///         | 'stdin' | 'stdout' | 'stderr' | 'args' | IDENTIFIER
@@ -1217,6 +1218,9 @@ pub const Parser = struct {
             .kw_rename => return self.renameExpr(),
             .kw_mkdir => return self.mkdirExpr(),
             .kw_exec => return self.execExpr(),
+            .kw_listen => return self.listenExpr(),
+            .kw_accept => return self.acceptExpr(),
+            .kw_connect => return self.connectExpr(),
             .kw_now => return self.nowExpr(),
             .kw_random => return self.randomExpr(),
             .kw_ord => return self.ordExpr(),
@@ -1722,6 +1726,41 @@ pub const Parser = struct {
         const input: ?*ast.Expr = if (self.match(.comma)) try self.expression() else null;
         _ = try self.expect(.rparen, "expected ')' after the argument list");
         return self.createExpr(.{ .exec = .{ .command = command, .args = args, .input = input } });
+    }
+
+    /// <listen-expr> ::= 'listen' '(' [ <expression> ',' ] <expression> ')'
+    fn listenExpr(self: *Parser) Error!*ast.Expr {
+        _ = self.advance(); // 'listen'
+        _ = try self.expect(.lparen, "expected '(' after 'listen'");
+        const first = try self.expression();
+        const second: ?*ast.Expr = if (self.match(.comma)) try self.expression() else null;
+        _ = try self.expect(.rparen, "expected ')' after the port");
+        return self.createExpr(.{ .listen = if (second) |port|
+            .{ .host = first, .port = port }
+        else
+            .{ .port = first } });
+    }
+
+    /// <accept-expr> ::= 'accept' '(' <expression> [ ',' <expression> ] ')'
+    fn acceptExpr(self: *Parser) Error!*ast.Expr {
+        _ = self.advance(); // 'accept'
+        _ = try self.expect(.lparen, "expected '(' after 'accept'");
+        const listener = try self.expression();
+        const timeout: ?*ast.Expr = if (self.match(.comma)) try self.expression() else null;
+        _ = try self.expect(.rparen, "expected ')' after accept's arguments");
+        return self.createExpr(.{ .accept = .{ .listener = listener, .timeout = timeout } });
+    }
+
+    /// <connect-expr> ::= 'connect' '(' <expression> ',' <expression> [ ',' <expression> ] ')'
+    fn connectExpr(self: *Parser) Error!*ast.Expr {
+        _ = self.advance(); // 'connect'
+        _ = try self.expect(.lparen, "expected '(' after 'connect'");
+        const host = try self.expression();
+        _ = try self.expect(.comma, "expected ',' after the host");
+        const port = try self.expression();
+        const timeout: ?*ast.Expr = if (self.match(.comma)) try self.expression() else null;
+        _ = try self.expect(.rparen, "expected ')' after connect's arguments");
+        return self.createExpr(.{ .connect = .{ .host = host, .port = port, .timeout = timeout } });
     }
 
     /// <now-expr> ::= 'now' '(' ')'
@@ -2446,6 +2485,15 @@ test "exec(x, y) CAN stand alone as a top-level statement, unlike int(x)" {
 
     try std.testing.expectEqual(@as(usize, 1), result.program.len);
     try std.testing.expectEqualStrings("true", result.program[0].kind.expr_stmt.exec.command.literal.string);
+}
+
+test "parses listen/accept/connect with and without their optional operands" {
+    try expectExprSexpr("listen(80)", "(listen 80)");
+    try expectExprSexpr("listen(\"0.0.0.0\", 80)", "(listen \"0.0.0.0\" 80)");
+    try expectExprSexpr("accept(server)", "(accept server)");
+    try expectExprSexpr("accept(server, 5000)", "(accept server 5000)");
+    try expectExprSexpr("connect(host, 80)", "(connect host 80)");
+    try expectExprSexpr("connect(host, 80, 5000)", "(connect host 80 5000)");
 }
 
 test "parses now()/random()/random(a, b) as expressions" {

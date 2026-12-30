@@ -25,13 +25,25 @@ pub const Listener = struct {
     /// `host` must be an IP address; names aren't resolved.
     pub fn listen(io: Io, host: []const u8, port: i64) !Listener {
         const address: net.IpAddress = try .parse(host, try parsePort(port));
-        return .{
-            .server = try address.listen(io, .{
-                // Lets POSIX rebind a port that is still in TIME_WAIT; on
-                // Windows it would let another process share the port.
-                .reuse_address = builtin.os.tag != .windows,
-            }),
+        // `std.Io.net` lets two servers share a port: always on Windows, and on
+        // POSIX with the option that rebinding a port in TIME_WAIT needs.
+        if (hasListener(io, address)) return error.AddressInUse;
+        return .{ .server = try address.listen(io, .{ .reuse_address = builtin.os.tag != .windows }) };
+    }
+
+    // ponytail: two servers started at the same instant can both pass this;
+    // binding a hand-made socket with exact options would close that gap.
+    fn hasListener(io: Io, address: net.IpAddress) bool {
+        // A wildcard address can't be connected to, but loopback reaches it.
+        const target: net.IpAddress = switch (address) {
+            .ip4 => |a| if (std.mem.allEqual(u8, &a.bytes, 0)) .{ .ip4 = .loopback(a.port) } else address,
+            .ip6 => |a| if (std.mem.allEqual(u8, &a.bytes, 0)) .{ .ip6 = .loopback(a.port) } else address,
         };
+        // A local listener answers at once; Windows retries a refusal for
+        // seconds, so don't wait for it.
+        const found = withTimeout(net.Stream, io, 200, connectAddress, .{ io, target }) catch return false;
+        found.close(io);
+        return true;
     }
 
     /// Waits without limit for the next client.
@@ -50,14 +62,19 @@ pub fn connect(io: Io, host: []const u8, port: i64, timeout_ms: ?u32) !net.Strea
 }
 
 fn connectBlocking(io: Io, host: []const u8, port: u16) anyerror!net.Stream {
-    const options: net.IpAddress.ConnectOptions = .{ .mode = .stream, .protocol = .tcp };
     if (net.IpAddress.parse(host, port)) |address| {
-        return address.connect(io, options);
+        return connectAddress(io, address);
     } else |_| {
         const name: net.HostName = try .init(host);
-        return name.connect(io, port, options);
+        return name.connect(io, port, connect_options);
     }
 }
+
+fn connectAddress(io: Io, address: net.IpAddress) anyerror!net.Stream {
+    return address.connect(io, connect_options);
+}
+
+const connect_options: net.IpAddress.ConnectOptions = .{ .mode = .stream, .protocol = .tcp };
 
 /// One open connection. `reader` and `writer` borrow this struct's own
 /// buffers, so it must be at its final address before `init` and stay there.
@@ -272,6 +289,31 @@ test "closing sends buffered writes, and the peer then reads end of input" {
     try testing.expectEqualStrings("bye", try pair.server.reader.take(3));
     try testing.expectError(error.EndOfStream, pair.server.reader.takeByte());
     try testing.expectEqual(null, pair.server.err);
+}
+
+test "a port with a live listener can't be bound again" {
+    const io = testing.io;
+    const any_port: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var first = try any_port.listen(io, .{});
+    const port = first.socket.address.getPort();
+    try testing.expectError(error.AddressInUse, Listener.listen(io, "127.0.0.1", port));
+    try testing.expectError(error.AddressInUse, Listener.listen(io, "0.0.0.0", port));
+    first.deinit(io);
+
+    var second = try Listener.listen(io, "127.0.0.1", port);
+    defer second.close(io);
+    try testing.expectError(error.AddressInUse, Listener.listen(io, "127.0.0.1", port));
+}
+
+test "a refused connection says so" {
+    // Zig's Windows sockets report a refusal as `error.Unexpected`.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const any_port: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try any_port.listen(io, .{});
+    const port = listener.socket.address.getPort();
+    listener.deinit(io);
+    try testing.expectError(error.ConnectionRefused, connect(io, "127.0.0.1", port, null));
 }
 
 test "bad ports, addresses and timeouts are rejected" {

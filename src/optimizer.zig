@@ -275,6 +275,19 @@ fn optimizeExpr(allocator: std.mem.Allocator, expr: *ast.Expr) std.mem.Allocator
             try optimizeExpr(allocator, x.args);
             if (x.input) |input| try optimizeExpr(allocator, input);
         },
+        .listen => |l| {
+            if (l.host) |host| try optimizeExpr(allocator, host);
+            try optimizeExpr(allocator, l.port);
+        },
+        .accept => |x| {
+            try optimizeExpr(allocator, x.listener);
+            if (x.timeout) |timeout| try optimizeExpr(allocator, timeout);
+        },
+        .connect => |x| {
+            try optimizeExpr(allocator, x.host);
+            try optimizeExpr(allocator, x.port);
+            if (x.timeout) |timeout| try optimizeExpr(allocator, timeout);
+        },
         .random_range => |r| {
             try optimizeExpr(allocator, r.start);
             try optimizeExpr(allocator, r.end);

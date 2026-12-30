@@ -1314,7 +1314,7 @@ pub const Compiler = struct {
             .read_bytes => StaticType{ .scalar = .int },
             .write_value => StaticType{ .scalar = .int },
             .write_bytes => StaticType{ .scalar = .int },
-            .open_file => StaticType.stream,
+            .open_file, .listen, .accept, .connect => StaticType.stream,
             .list_push => StaticType{ .scalar = .int },
             .map_has => StaticType{ .scalar = .bool },
             // `bool` for the map case, but a list's element type isn't
@@ -2060,6 +2060,30 @@ pub const Compiler = struct {
                 }
                 _ = try self.chunk.emit(self.allocator, .exec);
             },
+            .listen => |l| {
+                if (l.host) |host| {
+                    try self.checkExpectedType(host, DeclaredType.builtin(.string), "listen", "listen's host must be a string");
+                    try self.compileExpr(host);
+                } else {
+                    try self.compileLiteral(.{ .string = "127.0.0.1" });
+                }
+                try self.checkExpectedType(l.port, DeclaredType.builtin(.int), "listen", "listen's port must be an int");
+                try self.compileExpr(l.port);
+                _ = try self.chunk.emit(self.allocator, .listen);
+            },
+            .accept => |x| {
+                try self.compileExpr(x.listener);
+                try self.compileTimeout(x.timeout, "accept", "accept's timeout must be an int");
+                _ = try self.chunk.emit(self.allocator, .accept);
+            },
+            .connect => |x| {
+                try self.checkExpectedType(x.host, DeclaredType.builtin(.string), "connect", "connect's host must be a string");
+                try self.compileExpr(x.host);
+                try self.checkExpectedType(x.port, DeclaredType.builtin(.int), "connect", "connect's port must be an int");
+                try self.compileExpr(x.port);
+                try self.compileTimeout(x.timeout, "connect", "connect's timeout must be an int");
+                _ = try self.chunk.emit(self.allocator, .connect);
+            },
             .time_now => _ = try self.chunk.emit(self.allocator, .now),
             .random_float => _ = try self.chunk.emit(self.allocator, .random_float),
             .random_range => |r| {
@@ -2381,6 +2405,13 @@ pub const Compiler = struct {
             if (m == info.module) return true;
         }
         return false;
+    }
+
+    /// An omitted timeout compiles as `0`, which means no limit.
+    fn compileTimeout(self: *Compiler, timeout: ?*const ast.Expr, name: []const u8, message: []const u8) CompileError!void {
+        const expr = timeout orelse return self.compileLiteral(.{ .int = 0 });
+        try self.checkExpectedType(expr, DeclaredType.builtin(.int), name, message);
+        try self.compileExpr(expr);
     }
 
     fn compileLiteral(self: *Compiler, lit: ast.Literal) CompileError!void {
@@ -5213,6 +5244,22 @@ fn runProgramWithProcess(
         .process = .{ .io = std.testing.io, .dir = dir },
     });
     return .{ .out = out.buffered(), .err = err.buffered() };
+}
+
+test "listen/accept/connect are streams, and their operands are type-checked" {
+    const allocator = std.testing.allocator;
+    try expectCompileError(allocator, "string s := listen(80)\n", SemanticError.TypeMismatch);
+    try expectCompileError(allocator, "listen(\"80\")\n", SemanticError.TypeMismatch);
+    try expectCompileError(allocator, "listen(80, \"0.0.0.0\")\n", SemanticError.TypeMismatch);
+    try expectCompileError(allocator, "accept(listen(80), \"soon\")\n", SemanticError.TypeMismatch);
+    try expectCompileError(allocator, "connect(80, 80)\n", SemanticError.TypeMismatch);
+}
+
+test "a program run with no network access can't use listen or connect" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectError(vm_mod.RuntimeError.NetworkUnavailable, runProgram(allocator, "listen(80)\n", &buf));
+    try std.testing.expectError(vm_mod.RuntimeError.NetworkUnavailable, runProgram(allocator, "connect(\"127.0.0.1\", 80)\n", &buf));
 }
 
 test "exec(...)'s static type is map" {

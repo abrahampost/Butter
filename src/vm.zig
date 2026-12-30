@@ -5,6 +5,7 @@ const std = @import("std");
 const chunk_mod = @import("chunk.zig");
 const value_mod = @import("value.zig");
 const json_mod = @import("json.zig");
+const net_mod = @import("net.zig");
 const Chunk = chunk_mod.Chunk;
 const Value = value_mod.Value;
 const Object = value_mod.Object;
@@ -102,6 +103,18 @@ pub const RuntimeError = error{
     /// signal, stopped, or some other non-`exited` termination) — there is
     /// no sane `int` in 0..255 to report as `exit_code` in that case.
     ProcessTerminatedAbnormally,
+
+    // TCP sockets (ISA.bnf section 24, GRAMMAR.bnf design note 3ah).
+    /// The embedder gave the VM no network access (see `Host.net`).
+    NetworkUnavailable,
+    /// The address or port is invalid, already in use, or not permitted.
+    ListenFailed,
+    /// The operand isn't a listener, or no client could be accepted on it.
+    AcceptFailed,
+    /// The host couldn't be found or reached, or it refused the connection.
+    ConnectFailed,
+    /// A socket operation took longer than its connection's timeout.
+    SocketTimeout,
 
     // Maps, lists, and JSON (ISA.bnf sections 11 and 12).
     /// Reading a map key that isn't present. No diagnostic — the bare tag
@@ -234,6 +247,9 @@ pub const Host = struct {
     /// something every `Vm` has by default. `null` fails `exec` with
     /// `RuntimeError.ProcessesUnavailable`.
     process: ?Process = null,
+    /// Network access for `listen`/`connect`. Gated like `fs`: `null` fails
+    /// both with `RuntimeError.NetworkUnavailable`.
+    net: ?std.Io = null,
     /// Wall-clock and entropy access for `now()`/`random()` (ISA.bnf section
     /// 18, GRAMMAR.bnf design note 3y) — gated exactly like `fs`/`process`:
     /// `null` fails `now()` with `RuntimeError.ClockUnavailable`, and fails
@@ -302,14 +318,14 @@ pub const Diagnostic = struct {
     cause: []const u8,
 };
 
-/// One entry in the VM's open-stream table. `handle` holds a file reader or
-/// a file writer but never both: a file is opened in exactly one direction,
+/// One entry in the VM's open-stream table. A file's `handle` is a reader or
+/// a writer but never both: a file is opened in exactly one direction,
 /// so the other would only ever be an unused (and misleading) way to reach
 /// the same file. `io` is whichever one opened the stream, so closing it
 /// needs nothing from the `Host`.
 ///
-/// `buffer` is owned by this entry and borrowed by whichever handle is
-/// active, which is why `openFile` fills the table slot in first and only
+/// `buffer` is owned by this entry and borrowed by a file's handle (a
+/// connection has its own), which is why `openFile` fills the table slot in first and only
 /// then points the handle at `&slot.buffer` — the handle must reference the
 /// buffer's final address. That also means a `Vm` must not be moved while
 /// it has files open; nothing does, since `run` operates through `*Vm`.
@@ -321,6 +337,8 @@ const OpenStream = struct {
     const Handle = union(enum) {
         reading: std.Io.File.Reader,
         writing: std.Io.File.Writer,
+        listener: net_mod.Listener,
+        connection: net_mod.Connection,
     };
 };
 
@@ -770,7 +788,7 @@ pub const Vm = struct {
         return RuntimeError.TypeMismatch;
     }
 
-    fn failFile(self: *Vm, comptime err: RuntimeError, operation: []const u8, path: []const u8, cause: []const u8) RuntimeError {
+    fn failFile(self: *Vm, err: RuntimeError, operation: []const u8, path: []const u8, cause: []const u8) RuntimeError {
         const kept = self.diagnostic_path[0..@min(path.len, diagnostic_path_max)];
         @memcpy(kept, path[0..kept.len]);
         self.diagnostic = .{ .operation = operation, .path = kept, .cause = cause };
@@ -876,6 +894,11 @@ pub const Vm = struct {
                 w.file.close(entry.io);
             },
             .reading => |*r| r.file.close(entry.io),
+            .listener => |*l| l.close(entry.io),
+            .connection => |*c| c.close() catch |err| {
+                self.streams[slot] = null;
+                return self.failSocket(RuntimeError.StreamWriteFailed, "close", err);
+            },
         }
         self.streams[slot] = null;
 
@@ -895,6 +918,65 @@ pub const Vm = struct {
             };
         }
         if (first_error) |err| return err;
+    }
+
+    fn failSocket(self: *Vm, err: RuntimeError, operation: []const u8, cause: anyerror) RuntimeError {
+        return self.failFile(if (cause == error.Timeout) RuntimeError.SocketTimeout else err, operation, "", @errorName(cause));
+    }
+
+    /// `err` with a socket's own cause attached, or unchanged for any other
+    /// stream.
+    fn streamFailure(self: *Vm, stream: value_mod.Stream, operation: []const u8, err: RuntimeError) RuntimeError {
+        if (stream != .file) return err;
+        const entry = try self.streamEntry(stream.file);
+        if (entry.handle != .connection) return err;
+        return self.failSocket(err, operation, entry.handle.connection.err orelse return err);
+    }
+
+    fn openListener(self: *Vm, host: Host, address: []const u8, port: i64) RuntimeError!Value {
+        var where_buf: [diagnostic_path_max]u8 = undefined;
+        const where = std.fmt.bufPrint(&where_buf, "{s}:{d}", .{ address, port }) catch address;
+        const io = host.net orelse return self.failFile(RuntimeError.NetworkUnavailable, "listen", where, "this program was run without network access");
+        const slot = try self.freeSlot("listen", where);
+        const listener = net_mod.Listener.listen(io, address, port) catch |err| return self.failFile(RuntimeError.ListenFailed, "listen", where, @errorName(err));
+        self.streams[slot] = .{ .io = io, .handle = .{ .listener = listener } };
+        return .{ .stream = .{ .file = @intCast(slot) } };
+    }
+
+    fn acceptConnection(self: *Vm, host: Host, stream: value_mod.Stream, timeout: i64) !Value {
+        const entry = if (stream == .file) try self.streamEntry(stream.file) else null;
+        if (entry == null or entry.?.handle != .listener) return self.failFile(RuntimeError.AcceptFailed, "accept", "", "this stream did not come from listen");
+        const timeout_ms = net_mod.parseTimeout(timeout) catch |err| return self.failFile(RuntimeError.AcceptFailed, "accept", "", @errorName(err));
+        const slot = try self.freeSlot("accept", "");
+
+        // The wait can be long, so show what the program has printed so far.
+        try host.out.flush();
+        if (host.err) |err| try err.flush();
+
+        const socket = entry.?.handle.listener.accept(entry.?.io) catch |err| return self.failFile(RuntimeError.AcceptFailed, "accept", "", @errorName(err));
+        return self.addConnection(slot, entry.?.io, socket, timeout_ms);
+    }
+
+    fn openConnection(self: *Vm, host: Host, address: []const u8, port: i64, timeout: i64) RuntimeError!Value {
+        var where_buf: [diagnostic_path_max]u8 = undefined;
+        const where = std.fmt.bufPrint(&where_buf, "{s}:{d}", .{ address, port }) catch address;
+        const io = host.net orelse return self.failFile(RuntimeError.NetworkUnavailable, "connect", where, "this program was run without network access");
+        const timeout_ms = net_mod.parseTimeout(timeout) catch |err| return self.failFile(RuntimeError.ConnectFailed, "connect", where, @errorName(err));
+        const slot = try self.freeSlot("connect", where);
+        const socket = net_mod.connect(io, address, port, timeout_ms) catch |err| return self.failFile(
+            if (err == error.Timeout) RuntimeError.SocketTimeout else RuntimeError.ConnectFailed,
+            "connect",
+            where,
+            @errorName(err),
+        );
+        return self.addConnection(slot, io, socket, timeout_ms);
+    }
+
+    fn addConnection(self: *Vm, slot: usize, io: std.Io, socket: std.Io.net.Stream, timeout_ms: ?u32) Value {
+        // In the table first: a connection borrows its own buffers.
+        self.streams[slot] = .{ .io = io, .handle = .{ .connection = undefined } };
+        self.streams[slot].?.handle.connection.init(io, socket, timeout_ms);
+        return .{ .stream = .{ .file = @intCast(slot) } };
     }
 
     /// `exists(path)` (ISA.bnf section 16). Deliberately lenient: ANY reason
@@ -1103,7 +1185,8 @@ pub const Vm = struct {
                 const entry = try self.streamEntry(slot);
                 return switch (entry.handle) {
                     .reading => |*r| &r.interface,
-                    .writing => RuntimeError.StreamNotReadable,
+                    .connection => |*c| &c.reader,
+                    .writing, .listener => RuntimeError.StreamNotReadable,
                 };
             },
         }
@@ -1123,7 +1206,8 @@ pub const Vm = struct {
                 const entry = try self.streamEntry(slot);
                 return switch (entry.handle) {
                     .writing => |*w| &w.interface,
-                    .reading => RuntimeError.StreamNotWritable,
+                    .connection => |*c| &c.writer,
+                    .reading, .listener => RuntimeError.StreamNotWritable,
                 };
             },
         }
@@ -1322,6 +1406,11 @@ pub const Vm = struct {
             error.RemoveFailed,
             error.RenameFailed,
             error.MkdirFailed,
+            error.NetworkUnavailable,
+            error.ListenFailed,
+            error.AcceptFailed,
+            error.ConnectFailed,
+            error.SocketTimeout,
             error.ProcessesUnavailable,
             error.ProcessSpawnFailed,
             error.ProcessTerminatedAbnormally,
@@ -2193,6 +2282,35 @@ pub const Vm = struct {
                 try self.push(try self.execProcess(host, command, args_val.object.payload.list.items, input));
             },
 
+            // ---- TCP sockets (ISA.bnf section 24) ----
+            .listen => {
+                const port_val = try self.pop();
+                defer port_val.decref(self.allocator);
+                const host_val = try self.pop();
+                defer host_val.decref(self.allocator);
+                const address = host_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
+                if (port_val != .int) return RuntimeError.TypeMismatch;
+                try self.push(try self.openListener(host, address, port_val.int));
+            },
+            .accept => {
+                const timeout_val = try self.pop();
+                defer timeout_val.decref(self.allocator);
+                const stream = try self.popStream();
+                if (timeout_val != .int) return RuntimeError.TypeMismatch;
+                try self.push(try self.acceptConnection(host, stream, timeout_val.int));
+            },
+            .connect => {
+                const timeout_val = try self.pop();
+                defer timeout_val.decref(self.allocator);
+                const port_val = try self.pop();
+                defer port_val.decref(self.allocator);
+                const host_val = try self.pop();
+                defer host_val.decref(self.allocator);
+                const address = host_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
+                if (port_val != .int or timeout_val != .int) return RuntimeError.TypeMismatch;
+                try self.push(try self.openConnection(host, address, port_val.int, timeout_val.int));
+            },
+
             // ---- Time and randomness (ISA.bnf section 18) ----
 
             .now => {
@@ -2512,7 +2630,7 @@ pub const Vm = struct {
                     try self.push(.{ .int = 0 });
                     return .running;
                 };
-                const n = try readInto(reader, self.io_buffer[0..ref.len]);
+                const n = readInto(reader, self.io_buffer[0..ref.len]) catch |err| return self.streamFailure(stream, "read", err);
                 self.scatterBytes(ref, n);
                 try self.push(.{ .int = @intCast(n) });
             },
@@ -2520,7 +2638,8 @@ pub const Vm = struct {
                 const v = try self.pop();
                 defer v.decref(self.allocator);
                 const stream = try self.popStream();
-                const n = try writeValue(v, try self.writerFor(host, stream));
+                const writer = try self.writerFor(host, stream);
+                const n = writeValue(v, writer) catch |err| return self.streamFailure(stream, "write", err);
                 try self.push(.{ .int = @intCast(n) });
             },
             .write_bytes => {
@@ -2540,7 +2659,7 @@ pub const Vm = struct {
 
                 try self.gatherBytes(ref, n);
                 if (try self.writerFor(host, stream)) |w| {
-                    w.writeAll(self.io_buffer[0..n]) catch return RuntimeError.StreamWriteFailed;
+                    w.writeAll(self.io_buffer[0..n]) catch return self.streamFailure(stream, "write", RuntimeError.StreamWriteFailed);
                 }
                 try self.push(.{ .int = @intCast(n) });
             },
@@ -6290,6 +6409,11 @@ test "every RuntimeError variant has the catchability ISA.bnf section 14 documen
         RuntimeError.RemoveFailed,
         RuntimeError.RenameFailed,
         RuntimeError.MkdirFailed,
+        RuntimeError.NetworkUnavailable,
+        RuntimeError.ListenFailed,
+        RuntimeError.AcceptFailed,
+        RuntimeError.ConnectFailed,
+        RuntimeError.SocketTimeout,
         RuntimeError.ProcessesUnavailable,
         RuntimeError.ProcessSpawnFailed,
         RuntimeError.ProcessTerminatedAbnormally,
