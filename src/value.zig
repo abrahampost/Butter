@@ -126,6 +126,8 @@ pub const Object = struct {
     };
 
     pub const Record = struct {
+        /// Index into `chunk.Program.struct_types`, which identifies the type.
+        type_index: u32,
         type_name: []const u8,
         field_names: []const []const u8,
         fields: []Value,
@@ -635,6 +637,7 @@ test "destroying a record recursively decrefs its fields and frees the fields sl
     fields[1] = .{ .object = inner }; // adopts inner's +1
 
     const record_obj = try Object.create(allocator, .{ .record = .{
+        .type_index = 0,
         .type_name = "Point",
         .field_names = &field_names,
         .fields = fields,
@@ -650,6 +653,7 @@ test "print renders a record like a map, keyed by its declared field names" {
     fields[1] = try Value.newString(allocator, "a");
 
     const record_obj = try Object.create(allocator, .{ .record = .{
+        .type_index = 0,
         .type_name = "Point",
         .field_names = &field_names,
         .fields = fields,
@@ -668,9 +672,9 @@ test "eql compares records by pointer identity, never deep" {
     const fields_b = try allocator.alloc(Value, 1);
     fields_b[0] = .{ .int = 1 };
 
-    const a = try Object.create(allocator, .{ .record = .{ .type_name = "Point", .field_names = &field_names, .fields = fields_a } });
+    const a = try Object.create(allocator, .{ .record = .{ .type_index = 0, .type_name = "Point", .field_names = &field_names, .fields = fields_a } });
     defer (Value{ .object = a }).decref(allocator);
-    const b = try Object.create(allocator, .{ .record = .{ .type_name = "Point", .field_names = &field_names, .fields = fields_b } });
+    const b = try Object.create(allocator, .{ .record = .{ .type_index = 0, .type_name = "Point", .field_names = &field_names, .fields = fields_b } });
     defer (Value{ .object = b }).decref(allocator);
 
     try std.testing.expect(Value.eql(.{ .object = a }, .{ .object = a }));

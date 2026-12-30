@@ -274,6 +274,18 @@ pub fn packIndexOperand(slot: u32, length: u32) u32 {
     return (length << 16) | slot;
 }
 
+/// FIELD_GET/FIELD_SET's operand: the struct type expected, and which field.
+pub fn packFieldOperand(type_index: u32, field_index: u32) u32 {
+    std.debug.assert(type_index <= 0xFFFF and field_index <= 0xFFFF);
+    return (type_index << 16) | field_index;
+}
+
+pub const FieldOperand = struct { type_index: u32, field_index: u32 };
+
+pub fn unpackFieldOperand(operand: u32) FieldOperand {
+    return .{ .type_index = operand >> 16, .field_index = operand & 0xFFFF };
+}
+
 pub const IndexOperand = struct { slot: u32, length: u32 };
 
 pub fn unpackIndexOperand(operand: u32) IndexOperand {
@@ -414,7 +426,11 @@ pub const Chunk = struct {
                     try writer.print(" slot={d} len={d}\n", .{ idx.slot, idx.length });
                 },
                 .jump, .jump_if_false, .jump_if_false_pop, .push_handler => try writer.print(" -> {d}\n", .{instr.operand}),
-                .call, .call_value, .make_list, .make_map, .make_struct, .field_get, .field_set => try writer.print(" #{d}\n", .{instr.operand}),
+                .call, .call_value, .make_list, .make_map, .make_struct => try writer.print(" #{d}\n", .{instr.operand}),
+                .field_get, .field_set => {
+                    const field = unpackFieldOperand(instr.operand);
+                    try writer.print(" type=#{d} field=#{d}\n", .{ field.type_index, field.field_index });
+                },
                 .open => {
                     const mode: value_mod.OpenMode = @enumFromInt(instr.operand);
                     try writer.print(" {s}\n", .{mode.name()});
@@ -735,15 +751,15 @@ test "disassemble renders make_struct, field_get, and field_set with their opera
     defer chunk.deinit(allocator);
 
     _ = try chunk.emitWithOperand(allocator, .make_struct, 0);
-    _ = try chunk.emitWithOperand(allocator, .field_get, 1);
-    _ = try chunk.emitWithOperand(allocator, .field_set, 1);
+    _ = try chunk.emitWithOperand(allocator, .field_get, packFieldOperand(2, 1));
+    _ = try chunk.emitWithOperand(allocator, .field_set, packFieldOperand(2, 1));
 
     var buf: [128]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
     try chunk.disassemble(&writer);
 
     try std.testing.expectEqualStrings(
-        "0000 make_struct #0\n0001 field_get #1\n0002 field_set #1\n",
+        "0000 make_struct #0\n0001 field_get type=#2 field=#1\n0002 field_set type=#2 field=#1\n",
         writer.buffered(),
     );
 }

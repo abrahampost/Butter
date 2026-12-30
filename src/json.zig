@@ -320,7 +320,7 @@ test "stringify renders a record like a map, keyed by its declared field names" 
     const fields = try allocator.alloc(Value, 2);
     fields[0] = .{ .int = 1 };
     fields[1] = try Value.newString(allocator, "a");
-    const record_obj = try Object.create(allocator, .{ .record = .{ .type_name = "Point", .field_names = &field_names, .fields = fields } });
+    const record_obj = try Object.create(allocator, .{ .record = .{ .type_index = 0, .type_name = "Point", .field_names = &field_names, .fields = fields } });
     try expectStringified(.{ .object = record_obj }, "{\"x\":1,\"y\":\"a\"}");
     (Value{ .object = record_obj }).decref(allocator);
 }

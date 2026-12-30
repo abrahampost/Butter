@@ -628,31 +628,30 @@
                                                literal (`TypeName{...}`,
                                                GRAMMAR.bnf design note 3z)
                                                compiles to.
-   FIELD_GET    #field_index  ( struct -- v )  pops struct (always a RECORD
-                                               object — compiler-verified,
-                                               never anything else reaches
-                                               here from compiled source);
-                                               pushes fields[field_index],
-                                               increffed. Unlike INDEX_GET,
-                                               this can raise no
-                                               RuntimeError at all — the
-                                               field's existence and index
-                                               are both resolved at compile
-                                               time (`SemanticError
-                                               .UnknownField` otherwise).
+   FIELD_GET    #type_index<<16|field_index
+                              ( struct -- v )  pops struct; TypeMismatch
+                                               unless it's a RECORD of type
+                                               type_index, which a value out
+                                               of a map/list may not be.
+                                               Pushes fields[field_index],
+                                               increffed. The field's
+                                               existence and index are both
+                                               resolved at compile time
+                                               (`SemanticError.UnknownField`
+                                               otherwise).
                                                What `p.field` (a struct
                                                field read) compiles to.
-   FIELD_SET    #field_index  ( struct v -- v )
-                                               increfs v, decrefs the old
+   FIELD_SET    #type_index<<16|field_index
+                              ( struct v -- v )
+                                               checks struct as FIELD_GET
+                                               does, increfs v, decrefs the old
                                                fields[field_index], stores v
                                                there, decrefs struct (this
                                                instruction's own reference to
                                                it — the record itself lives
                                                on independent of this),
-                                               pushes v back. Same "no
-                                               RuntimeError possible" story
-                                               as FIELD_GET. What `p.field :=
-                                               v` compiles to.
+                                               pushes v back. What `p.field
+                                               := v` compiles to.
 
    HALT                                       stop execution (only ever
                                                appears in the main chunk, at
@@ -1981,8 +1980,8 @@
    -------------------------------------------------------------------------- *)
 
    RECORD (a fourth `value.Object.Payload` variant, alongside STRING/list/
-   map) is `{ type_name: []const u8, field_names: []const []const u8,
-   fields: []Value }`. `type_name`/`field_names` are shared, PROGRAM-owned
+   map) is `{ type_index: u32, type_name: []const u8,
+   field_names: []const []const u8, fields: []Value }`. `type_name`/`field_names` are shared, PROGRAM-owned
    slices — every instance of the same struct type points at the exact same
    two slices (borrowed from that type's own `chunk_mod.StructType` entry,
    below), never duplicated per instance; only `fields` (this instance's own
@@ -2007,14 +2006,14 @@
    which `Vm.errorValue` hardcodes rather than looking up by name.
 
    MAKE_STRUCT/FIELD_GET/FIELD_SET are documented in full in section 3,
-   above. The key structural fact those three entries lean on: NEITHER
-   FIELD_GET NOR FIELD_SET CAN RAISE A RUNTIME ERROR. This is the entire
-   payoff of a struct being a NEW, compile-time-resolved value kind rather
-   than sugar over `map`: every field name is checked exactly once, at
-   compile time (`SemanticError.UnknownField`/`NotAStruct`), so by the time
-   either opcode runs, the field is known to exist at that exact index —
-   there is no `RuntimeError.KeyNotFound` counterpart the way a bad map key
-   read has.
+   above. Every field NAME is checked exactly once, at compile time
+   (`SemanticError.UnknownField`/`NotAStruct`), so there is no
+   `RuntimeError.KeyNotFound` counterpart the way a bad map key read has.
+   The VALUE is checked when either opcode runs: a map/list element has no
+   static type, so `User u := m["x"]` compiles whatever the element holds,
+   and using `u` as a User is `TypeMismatch` if it isn't one. RECORD's
+   `type_index` is what identifies its type. THROW checks its operand the
+   same way, against `Error`.
 
    `Local.named_ref`/`FunctionInfo.return_named_ref`/`param_named_refs`
    (section 5) are how the compiler tracks "this local/parameter/return is

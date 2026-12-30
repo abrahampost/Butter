@@ -1064,9 +1064,9 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
      operations — see the Fields/Enums shared design note below for how a
      `.` is disambiguated from an enum variant reference. Both are fully
      resolved at compile time (the field's index AND its declared type are
-     both known before any code is emitted for them) — unlike bracket-
-     indexing a map/list, NO runtime error is possible from a field
-     read/write once it compiles at all.
+     both known before any code is emitted for them). The one runtime error
+     possible is `TypeMismatch`, when a map/list element that isn't this
+     struct type was put in a variable declared as one.
    - `==`/`!=` between two struct values compare by POINTER IDENTITY only
      (never deep), the exact same rule `map`/`list` already follow — no
      special case for structs. *)

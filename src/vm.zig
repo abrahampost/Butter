@@ -1321,6 +1321,15 @@ pub const Vm = struct {
         try toBytes(self.stack[ref.base..][0..len], self.io_buffer[0..len]);
     }
 
+    /// The fields of a struct of type `type_index`. A map/list element can put
+    /// any value in a struct-typed variable, so this is checked on every use.
+    inline fn structFields(v: Value, type_index: u32) RuntimeError![]Value {
+        if (v != .object or v.object.payload != .record) return RuntimeError.TypeMismatch;
+        const record = v.object.payload.record;
+        if (record.type_index != type_index) return RuntimeError.TypeMismatch;
+        return record.fields;
+    }
+
     fn toBytes(elements: []const Value, out: []u8) RuntimeError!void {
         for (elements, out) |element, *byte| {
             if (element != .int) return RuntimeError.TypeMismatch;
@@ -1545,6 +1554,7 @@ pub const Vm = struct {
         // before it allocates `fields` at all.
         @memset(fields, .null_value);
         const obj = try Object.create(self.allocator, .{ .record = .{
+            .type_index = error_type_index,
             .type_name = st.type_name,
             .field_names = st.field_names,
             .fields = fields,
@@ -1853,6 +1863,7 @@ pub const Vm = struct {
                 @memcpy(fields, self.stack[self.sp - n .. self.sp]);
                 self.sp -= n;
                 const obj = try Object.create(self.allocator, .{ .record = .{
+                    .type_index = instr.operand,
                     .type_name = st.type_name,
                     .field_names = st.field_names,
                     .fields = fields,
@@ -1865,14 +1876,8 @@ pub const Vm = struct {
             .field_get => {
                 const container = try self.pop();
                 defer container.decref(self.allocator);
-                // Compiler-verified: `container` is always a `.record` with
-                // at least `instr.operand + 1` fields — a wrong field name
-                // or a non-struct base is always a compile error
-                // (`SemanticError.UnknownField`/`NotAStruct`), never reaches
-                // here (ISA.bnf section 19) — unlike INDEX_GET's map-key
-                // lookup, there is no `RuntimeError` this instruction can
-                // raise.
-                const v = container.object.payload.record.fields[instr.operand];
+                const field = chunk_mod.unpackFieldOperand(instr.operand);
+                const v = (try structFields(container, field.type_index))[field.field_index];
                 v.incref();
                 try self.push(v);
                 instr = ex.chunk.code.items[ex.ip];
@@ -1886,9 +1891,10 @@ pub const Vm = struct {
                 errdefer v.decref(self.allocator); // undo the copy we're about to store, if push fails
                 const container = try self.pop();
                 defer container.decref(self.allocator);
-                const fields = container.object.payload.record.fields;
-                fields[instr.operand].decref(self.allocator);
-                fields[instr.operand] = v;
+                const field = chunk_mod.unpackFieldOperand(instr.operand);
+                const fields = try structFields(container, field.type_index);
+                fields[field.field_index].decref(self.allocator);
+                fields[field.field_index] = v;
                 try self.push(v);
                 instr = ex.chunk.code.items[ex.ip];
                 ex.ip += 1;
@@ -2730,6 +2736,10 @@ pub const Vm = struct {
             // handler binds is exactly the one the program built.
             .throw => {
                 const val = try self.pop();
+                _ = structFields(val, error_type_index) catch |err| {
+                    val.decref(self.allocator);
+                    return err;
+                };
                 if (ex.handler_count == 0) {
                     // No handler anywhere on the stack: hand the value to
                     // whoever called `run` the same way an uncaught

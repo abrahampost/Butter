@@ -635,8 +635,10 @@ Point origin                        # no initializer -> {x: 0.0, y: 0.0}, a real
 - `p.field` (read) / `p.field := v` (write) are the only two operations,
   both resolved **entirely at compile time** — a typo'd field name is
   `SemanticError.UnknownField` at compile time, never a runtime
-  `KeyNotFound` the way a bad map key would be. Neither op can raise a
-  `RuntimeError`.
+  `KeyNotFound` the way a bad map key would be.
+- A map/list element can be of any type, so `User u := m["x"]` always
+  compiles. If the element isn't a `User`, using a field of `u` is
+  `RuntimeError.TypeMismatch`.
 - `TypeName{field1: expr1, ...}` constructs an instance: **every**
   declared field is required, keyed by name, in any order.
   `MissingField` / `UnknownField` / `DuplicateFieldInLiteral` on

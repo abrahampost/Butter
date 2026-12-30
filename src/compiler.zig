@@ -2618,7 +2618,7 @@ pub const Compiler = struct {
         const type_index = try self.resolveStructBase(fa.base);
         const field_index = try self.findFieldIndex(type_index, fa.field);
         try self.compileExpr(fa.base);
-        _ = try self.chunk.emitWithOperand(self.allocator, .field_get, field_index);
+        _ = try self.chunk.emitWithOperand(self.allocator, .field_get, chunk_mod.packFieldOperand(@intCast(type_index), field_index));
     }
 
     /// `<base>.field := value` — the `.field_assign` counterpart to
@@ -2633,7 +2633,7 @@ pub const Compiler = struct {
         try self.checkExpectedType(fa.value, field_type, fa.field, "assigned value's type does not match the field's declared type");
         try self.compileExpr(fa.base);
         try self.compileExpr(fa.value);
-        _ = try self.chunk.emitWithOperand(self.allocator, .field_set, field_index);
+        _ = try self.chunk.emitWithOperand(self.allocator, .field_set, chunk_mod.packFieldOperand(@intCast(type_index), field_index));
     }
 
     /// Resolves `enum_name.variant_name` to a compile-time `Value.enum_value`
@@ -6918,6 +6918,42 @@ test "a function type can name structs, and its call result keeps the struct typ
         \\print apply(shift, Point{x: 1})
     , &buf);
     try std.testing.expectEqualStrings("3\n", output);
+}
+
+test "a struct-typed variable holding anything else is a catchable TypeMismatch on use" {
+    const allocator = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\struct User { string name }
+        \\struct Pair { int a, int b }
+        \\func (User u) greet() -> string { return "hi " + u.name }
+        \\func relabel(User u) -> string { return u.name := "x" + "y" }
+        \\func second(Pair p) -> int { return p.b }
+        \\list held := [3, "text", {"name": "map"}, Pair{a: 1, b: 2}, User{name: "Ada"}]
+        \\for i in 0..len(held) {
+        \\    User u := held[i]
+        \\    try { print u.name } catch e { print e.error }
+        \\    try { print u.greet() } catch e { print e.error }
+        \\    try { print relabel(u) } catch e { print e.error }
+        \\}
+        \\list functions := [second]
+        \\func(User) int f := functions[0]
+        \\try { print f(User{name: "Ada"}) } catch e { print e.error }
+    , &buf);
+    try std.testing.expectEqualStrings("TypeMismatch\n" ** 12 ++ "Ada\nhi Ada\nxy\n" ++ "TypeMismatch\n", output);
+}
+
+test "throwing a value that isn't an Error is a catchable TypeMismatch" {
+    const allocator = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const output = try runProgram(allocator,
+        \\struct Other { string error }
+        \\list held := [3, "text", Other{error: "fake"}]
+        \\for i in 0..len(held) {
+        \\    try { throw held[i] } catch e { print e.error }
+        \\}
+    , &buf);
+    try std.testing.expectEqualStrings("TypeMismatch\nTypeMismatch\nTypeMismatch\n", output);
 }
 
 test "function types naming different structs don't match" {
