@@ -1,0 +1,591 @@
+# A small HTTP/1.1 server with safe defaults: routing, middleware, typed
+# headers and structured logs.
+#
+#   import "http.std.butter"
+#
+#   func hello(Request req) -> Response {
+#       return respondText("hello, ${req.params["name"]}\n")
+#   }
+#
+#   App app := appNew()
+#   app.get("/hello/:name", hello)
+#   app.start(8080)
+#
+# It serves one client at a time and closes each connection after one reply.
+#
+# Function names are shared by a whole program, so the private functions here
+# start with `http`, and most of the public ones are methods.
+import "string.std.butter"
+import "json.std.butter"
+
+# ---- Errors -----------------------------------------------------------------
+
+# Thrown from a handler, middleware or anything they call, this becomes a
+# response with `status` and `message`. The client sees `message`.
+export func httpError(int status, string message) -> Error {
+    if status < 400 or status > 599 {
+        throw Error{error: "InvalidStatus", message: "httpError needs a status from 400 to 599, not ${status}", operation: "", path: ""}
+    }
+    return Error{error: "HttpError", message: message, operation: "${status}", path: ""}
+}
+
+# ---- Time -------------------------------------------------------------------
+
+func httpTwoDigits(int n) -> string {
+    if n < 10 {
+        return "0${n}"
+    }
+    return "${n}"
+}
+
+# "2026-12-30" for a number of days since 1970-01-01, counting in 400-year
+# eras of years that start in March, so that a leap day always comes last.
+func httpDay(int days) -> string {
+    int z := days + 719468
+    int era := z / 146097
+    int dayOfEra := z % 146097
+    int yearOfEra := (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365
+    int dayOfYear := dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
+    int monthIndex := (5 * dayOfYear + 2) / 153
+    int day := dayOfYear - (153 * monthIndex + 2) / 5 + 1
+    int month := monthIndex + 3
+    int year := yearOfEra + era * 400
+    if month > 12 {
+        month := month - 12
+        year := year + 1
+    }
+    return "${year}-${httpTwoDigits(month)}-${httpTwoDigits(day)}"
+}
+
+func httpClock(int seconds) -> string {
+    int s := seconds % 86400
+    return "${httpTwoDigits(s / 3600)}:${httpTwoDigits(s / 60 % 60)}:${httpTwoDigits(s % 60)}"
+}
+
+# "2026-12-30T16:55:22Z"
+func httpTimestamp(int seconds) -> string {
+    return "${httpDay(seconds / 86400)}T${httpClock(seconds)}Z"
+}
+
+# "Wed, 30 Dec 2026 16:55:22 GMT", the form a Date header takes.
+func httpDate(int seconds) -> string {
+    int days := seconds / 86400
+    list parts := split(httpDay(days), "-")
+    int weekday := (days + 4) % 7 * 3
+    int month := (int(parts[1]) - 1) * 3
+    string name := "SunMonTueWedThuFriSat"[weekday..(weekday + 3)]
+    string monthName := "JanFebMarAprMayJunJulAugSepOctNovDec"[month..(month + 3)]
+    return "${name}, ${parts[2]} ${monthName} ${parts[0]} ${httpClock(seconds)} GMT"
+}
+
+# ---- Logger -----------------------------------------------------------------
+
+# Writes one JSON object per line to stdout. `level` is the least severe level
+# written: "debug", "info", "warn", "error" or "off". `fields` go on every line.
+export struct Logger {
+    string level,
+    map fields
+}
+
+func httpSeverity(string level) -> int {
+    map levels := {"debug": 0, "info": 1, "warn": 2, "error": 3, "off": 4}
+    if !has(levels, level) {
+        throw Error{error: "InvalidLevel", message: "unknown log level '${level}'", operation: "", path: ""}
+    }
+    return levels[level]
+}
+
+# How many bytes the UTF-8 character at `s[i]` takes, or 0 if it isn't valid.
+func httpUtf8Width(string s, int i) -> int {
+    int first := ord(s[i])
+    if first < 128 {
+        return 1
+    }
+    int width := 2
+    if first >= 224 {
+        width := 3
+    }
+    if first >= 240 {
+        width := 4
+    }
+    if first < 194 or first > 244 or i + width > len(s) {
+        return 0
+    }
+    for k in 1..width {
+        int next := ord(s[i + k])
+        if next < 128 or next > 191 {
+            return 0
+        }
+    }
+    int second := ord(s[i + 1])
+    if first == 224 and second < 160 or first == 237 and second > 159 {
+        return 0
+    }
+    if first == 240 and second < 144 or first == 244 and second > 143 {
+        return 0
+    }
+    return width
+}
+
+# `s` with "?" for each byte that isn't part of valid UTF-8.
+func httpValidUtf8(string s) -> string {
+    list pieces
+    int i := 0
+    while i < len(s) {
+        int width := httpUtf8Width(s, i)
+        if width == 0 {
+            push(pieces, "?")
+            i := i + 1
+        } else {
+            push(pieces, s[i..(i + width)])
+            i := i + width
+        }
+    }
+    return join(pieces, "")
+}
+
+# Copies `from` into `into`, keeping whatever `into` already has.
+func httpAddFields(map into, map from) -> int {
+    list names := keys(from)
+    for i in 0..len(names) {
+        if !has(into, names[i]) {
+            into[names[i]] := from[names[i]]
+        }
+    }
+    return len(into)
+}
+
+func (Logger l) emit(string level, string message, map fields) -> bool {
+    if httpSeverity(level) < httpSeverity(l.level) {
+        return false
+    }
+    map line
+    line["time"] := httpTimestamp(int(now()))
+    line["level"] := level
+    line["msg"] := message
+    httpAddFields(line, l.fields)
+    httpAddFields(line, fields)
+    write(stdout, httpValidUtf8(stringify(line)) + "\n")
+    return true
+}
+
+# Each returns whether the level was enabled.
+export func (Logger l) debug(string message, map fields) -> bool {
+    return l.emit("debug", message, fields)
+}
+
+export func (Logger l) info(string message, map fields) -> bool {
+    return l.emit("info", message, fields)
+}
+
+export func (Logger l) warn(string message, map fields) -> bool {
+    return l.emit("warn", message, fields)
+}
+
+export func (Logger l) error(string message, map fields) -> bool {
+    return l.emit("error", message, fields)
+}
+
+# A logger that also puts `fields` on every line. The original is unchanged.
+export func (Logger l) with(map fields) -> Logger {
+    map all
+    httpAddFields(all, l.fields)
+    httpAddFields(all, fields)
+    return Logger{level: l.level, fields: all}
+}
+
+# ---- Text checks ------------------------------------------------------------
+
+# Whether `s` can be a header name or a method.
+func httpIsToken(string s) -> bool {
+    for i in 0..len(s) {
+        if !isAlphaNumeric(s[i]) and !contains("!#$%&'*+-.^_`|~", s[i]) {
+            return false
+        }
+    }
+    return len(s) > 0
+}
+
+# Whether `s` is free of control characters. A line break in a header value
+# would let whoever chose the value add headers of their own.
+func httpIsHeaderValue(string s) -> bool {
+    for i in 0..len(s) {
+        int byte := ord(s[i])
+        if byte < 32 and byte != 9 or byte == 127 {
+            return false
+        }
+    }
+    return true
+}
+
+func httpHexDigit(string c) -> int {
+    int at := indexOf("0123456789abcdef", toLower(c))
+    if at < 0 {
+        throw httpError(400, "malformed percent-encoding")
+    }
+    return at
+}
+
+# `s` with each %XX replaced by the byte it stands for.
+func httpDecode(string s) -> string {
+    if !contains(s, "%") {
+        return s
+    }
+    list pieces
+    int i := 0
+    while i < len(s) {
+        if s[i] == "%" {
+            if i + 2 >= len(s) {
+                throw httpError(400, "malformed percent-encoding")
+            }
+            push(pieces, chr(httpHexDigit(s[i + 1]) * 16 + httpHexDigit(s[i + 2])))
+            i := i + 3
+        } else {
+            push(pieces, s[i])
+            i := i + 1
+        }
+    }
+    return join(pieces, "")
+}
+
+# ---- Request ----------------------------------------------------------------
+
+# Headers that a client left out are "" (or 0). `accept` is a reserved word,
+# which is why the Accept header is `accepts`. `all` maps every header's
+# lowercase name to its value.
+export struct RequestHeaders {
+    string host,
+    string userAgent,
+    string accepts,
+    string contentType,
+    int contentLength,
+    string authorization,
+    string cookie,
+    string origin,
+    string referer,
+    map all
+}
+
+# The value of any header, or "" if the client didn't send it.
+export func (RequestHeaders h) value(string name) -> string {
+    string key := toLower(name)
+    if !has(h.all, key) {
+        return ""
+    }
+    return h.all[key]
+}
+
+export func (RequestHeaders h) contains(string name) -> bool {
+    return has(h.all, toLower(name))
+}
+
+# Adds a header as if the client had sent it.
+export func (RequestHeaders h) add(string name, string text) -> int {
+    string key := toLower(name)
+    if !httpIsToken(name) or !httpIsHeaderValue(text) {
+        throw httpError(400, "malformed header")
+    }
+    string all := text
+    if has(h.all, key) {
+        if key == "host" or key == "content-length" {
+            throw httpError(400, "repeated ${name} header")
+        }
+        string separator := ", "
+        if key == "cookie" {
+            separator := "; "
+        }
+        all := h.all[key] + separator + text
+    }
+    h.all[key] := all
+
+    if key == "content-length" {
+        if !isDigit(text) {
+            throw httpError(400, "malformed Content-Length")
+        }
+        if len(text) > 15 {
+            throw httpError(413, "request body too large")
+        }
+        h.contentLength := int(text)
+    }
+    if key == "host" { h.host := all }
+    if key == "user-agent" { h.userAgent := all }
+    if key == "accept" { h.accepts := all }
+    if key == "content-type" { h.contentType := all }
+    if key == "authorization" { h.authorization := all }
+    if key == "cookie" { h.cookie := all }
+    if key == "origin" { h.origin := all }
+    if key == "referer" { h.referer := all }
+    return len(h.all)
+}
+
+# `path` and `query` are decoded; `rawPath` is the path exactly as sent.
+# `params` holds the values that matched a route's `:name` segments. `state`
+# is for middleware to leave values in, and lasts as long as the request.
+# `shared` is the app's own map, the same one for every request.
+export struct Request {
+    string id,
+    string method,
+    string path,
+    string rawPath,
+    map query,
+    map params,
+    RequestHeaders headers,
+    string body,
+    Logger log,
+    map state,
+    map shared
+}
+
+func httpRequestId() -> string {
+    list digits
+    for i in 0..16 {
+        int at := random(0, 16)
+        push(digits, "0123456789abcdef"[at])
+    }
+    return join(digits, "")
+}
+
+func httpParseQuery(string text) -> map {
+    map query
+    list pairs := split(replace(text, "+", " "), "&")
+    for i in 0..len(pairs) {
+        string pair := pairs[i]
+        if pair != "" {
+            int equals := indexOf(pair, "=")
+            if equals < 0 {
+                query[httpDecode(pair)] := ""
+            } else {
+                query[httpDecode(pair[0..equals])] := httpDecode(pair[(equals + 1)..len(pair)])
+            }
+        }
+    }
+    return query
+}
+
+func (Request r) setTarget(string method, string target) -> bool {
+    if !httpIsToken(method) {
+        throw httpError(400, "malformed method")
+    }
+    if !startsWith(target, "/") {
+        throw httpError(400, "malformed request target")
+    }
+    for i in 0..len(target) {
+        int byte := ord(target[i])
+        if byte < 33 or byte > 126 {
+            throw httpError(400, "malformed request target")
+        }
+    }
+    r.method := method
+    r.rawPath := target
+    int question := indexOf(target, "?")
+    if question >= 0 {
+        r.rawPath := target[0..question]
+        r.query := httpParseQuery(target[(question + 1)..len(target)])
+    }
+    r.path := httpDecode(r.rawPath)
+    return true
+}
+
+# A request to pass to `app.handle`, e.g. requestNew("GET", "/users/7?full=1").
+export func requestNew(string method, string target) -> Request {
+    Request r
+    r.id := httpRequestId()
+    r.log.level := "info"
+    r.setTarget(method, target)
+    return r
+}
+
+# The body as a map. Throws a 400 if it isn't a JSON object.
+export func (Request r) jsonBody() -> map {
+    try {
+        return parseJson(r.body)
+    } catch e {
+        if e.error != "JsonParseFailed" {
+            throw e
+        }
+    }
+    throw httpError(400, "the request body must be a JSON object")
+}
+
+# Reads a request's lines, up to but not including the blank one.
+func (Request r) parseHead(string head) -> bool {
+    list lines := split(head, chr(13) + "\n")
+    list words := split(lines[0], " ")
+    if len(words) != 3 {
+        throw httpError(400, "malformed request line")
+    }
+    string version := words[2]
+    if version != "HTTP/1.1" and version != "HTTP/1.0" {
+        throw httpError(505, "only HTTP/1.0 and HTTP/1.1 are supported")
+    }
+    r.setTarget(words[0], words[1])
+
+    for i in 1..len(lines) {
+        string line := lines[i]
+        int colon := indexOf(line, ":")
+        if colon < 1 {
+            throw httpError(400, "malformed header")
+        }
+        r.headers.add(line[0..colon], trim(line[(colon + 1)..len(line)]))
+    }
+    if version == "HTTP/1.1" and !r.headers.contains("host") {
+        throw httpError(400, "missing Host header")
+    }
+    if r.headers.contains("transfer-encoding") {
+        throw httpError(400, "chunked bodies are not supported")
+    }
+    return true
+}
+
+# ---- Response ---------------------------------------------------------------
+
+# Set the common headers through their own fields and any other with `set`.
+export struct ResponseHeaders {
+    string contentType,
+    string cacheControl,
+    string location,
+    map others
+}
+
+func httpInvalidHeader(string message) -> Error {
+    return Error{error: "InvalidHeader", message: message, operation: "", path: ""}
+}
+
+# Sets a header, replacing any earlier value. Throws `InvalidHeader` for a
+# malformed name or value, and for a header that the server itself writes.
+export func (ResponseHeaders h) set(string name, string text) -> bool {
+    string key := toLower(name)
+    if !httpIsToken(name) or !httpIsHeaderValue(text) {
+        throw httpInvalidHeader("malformed response header")
+    }
+    list reserved := ["content-length", "connection", "date", "transfer-encoding", "x-request-id", "x-content-type-options"]
+    for i in 0..len(reserved) {
+        if key == reserved[i] {
+            throw httpInvalidHeader("the server writes the ${name} header itself")
+        }
+    }
+    if key == "content-type" {
+        h.contentType := text
+    } else if key == "cache-control" {
+        h.cacheControl := text
+    } else if key == "location" {
+        h.location := text
+    } else {
+        h.others[key] := [name, text]
+    }
+    return true
+}
+
+# The value of any header a handler has set, or "".
+export func (ResponseHeaders h) value(string name) -> string {
+    string key := toLower(name)
+    if key == "content-type" {
+        return h.contentType
+    }
+    if key == "cache-control" {
+        return h.cacheControl
+    }
+    if key == "location" {
+        return h.location
+    }
+    if has(h.others, key) {
+        return h.others[key][1]
+    }
+    return ""
+}
+
+export struct Response {
+    int status,
+    ResponseHeaders headers,
+    string body
+}
+
+export func respond(int status, string contentType, string body) -> Response {
+    Response res
+    res.status := status
+    res.headers.contentType := contentType
+    res.body := body
+    return res
+}
+
+export func respondText(string body) -> Response {
+    return respond(200, "text/plain; charset=utf-8", body)
+}
+
+export func respondHtml(string body) -> Response {
+    return respond(200, "text/html; charset=utf-8", body)
+}
+
+export func respondJson(map value) -> Response {
+    return respond(200, "application/json", stringify(value))
+}
+
+# Sends the client to `location` with a GET.
+export func respondRedirect(string location) -> Response {
+    Response res := respond(303, "", "")
+    res.headers.location := location
+    return res
+}
+
+export func respondError(int status, string message) -> Response {
+    return respond(status, "application/json", stringify({"status": status, "error": message}))
+}
+
+func httpReason(int status) -> string {
+    map success := {"200": "OK", "201": "Created", "202": "Accepted", "204": "No Content"}
+    map redirect := {"301": "Moved Permanently", "302": "Found", "303": "See Other", "304": "Not Modified", "307": "Temporary Redirect", "308": "Permanent Redirect"}
+    map client := {"400": "Bad Request", "401": "Unauthorized", "403": "Forbidden", "404": "Not Found", "405": "Method Not Allowed", "409": "Conflict", "410": "Gone", "413": "Content Too Large", "415": "Unsupported Media Type", "422": "Unprocessable Content", "429": "Too Many Requests", "431": "Request Header Fields Too Large"}
+    map server := {"500": "Internal Server Error", "501": "Not Implemented", "502": "Bad Gateway", "503": "Service Unavailable", "504": "Gateway Timeout", "505": "HTTP Version Not Supported"}
+    list groups := [success, redirect, client, server]
+    int group := status / 100 - 2
+    if group < len(groups) and has(groups[group], "${status}") {
+        return groups[group]["${status}"]
+    }
+    # The reason may be empty, but the space before it may not be left out.
+    return ""
+}
+
+# Throws unless the response can be sent as it is.
+func (Response r) check() -> bool {
+    if r.status == 0 {
+        throw Error{error: "NoResponse", message: "the handler or middleware returned no response", operation: "", path: ""}
+    }
+    if r.status < 200 or r.status > 599 {
+        throw Error{error: "InvalidStatus", message: "a response's status must be 200 to 599, not ${r.status}", operation: "", path: ""}
+    }
+    # A field can be assigned without going through `set`.
+    if !httpIsHeaderValue(r.headers.contentType + r.headers.cacheControl + r.headers.location) {
+        throw httpInvalidHeader("malformed response header")
+    }
+    return true
+}
+
+func (Response r) hasBody() -> bool {
+    return r.status != 204 and r.status != 304
+}
+
+# The status line and headers, including the blank line that ends them.
+func (Response r) head(string requestId) -> string {
+    list lines := ["HTTP/1.1 ${r.status} ${httpReason(r.status)}", "Date: ${httpDate(int(now()))}"]
+    if r.headers.contentType != "" {
+        push(lines, "Content-Type: ${r.headers.contentType}")
+    }
+    if r.hasBody() {
+        push(lines, "Content-Length: ${len(r.body)}")
+    }
+    if r.headers.cacheControl != "" {
+        push(lines, "Cache-Control: ${r.headers.cacheControl}")
+    }
+    if r.headers.location != "" {
+        push(lines, "Location: ${r.headers.location}")
+    }
+    list names := keys(r.headers.others)
+    for i in 0..len(names) {
+        push(lines, join(r.headers.others[names[i]], ": "))
+    }
+    push(lines, "X-Content-Type-Options: nosniff")
+    push(lines, "X-Request-Id: ${requestId}")
+    push(lines, "Connection: close")
+    string crlf := chr(13) + "\n"
+    return join(lines, crlf) + crlf + crlf
+}

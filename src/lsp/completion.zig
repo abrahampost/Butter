@@ -37,7 +37,7 @@ const keywords = [_][]const u8{
     "listen", "accept", "connect",
 };
 
-const stdlib_imports = [_][]const u8{ "math.std.butter", "collections.std.butter", "string.std.butter", "io.std.butter", "json.std.butter" };
+const stdlib_imports = [_][]const u8{ "math.std.butter", "collections.std.butter", "string.std.butter", "io.std.butter", "json.std.butter", "http.std.butter" };
 
 const Context = union(enum) {
     /// Index of the '.' token a member (field/method/variant) completion

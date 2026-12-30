@@ -278,7 +278,7 @@ fn expectCaseOutputWithNet(comptime name: []const u8) !void {
     defer out.deinit();
 
     var vm = butter.vm.Vm.init(allocator);
-    try vm.run(&compiled, .{ .out = &out.writer, .args = &.{port}, .net = io });
+    try vm.run(&compiled, .{ .out = &out.writer, .args = &.{port}, .net = io, .clock = io });
 
     try std.testing.expectEqualStrings(expected, out.written());
 }
@@ -303,7 +303,7 @@ fn runCapture(allocator: std.mem.Allocator, source: []const u8, args: []const []
     defer out.deinit();
 
     var vm = butter.vm.Vm.init(allocator);
-    try vm.run(&compiled, .{ .out = &out.writer, .args = args });
+    try vm.run(&compiled, .{ .out = &out.writer, .args = args, .clock = std.testing.io });
 
     return .{ .output = try out.toOwnedSlice(), .exit_code = vm.exit_code };
 }
@@ -451,6 +451,44 @@ test "exec: spawns a real process and captures stdout/stderr/exit_code" {
         &.{ "/bin/sh", "-c", "printf %s hello; printf %s world 1>&2; exit 7" };
 
     try expectCaseOutputWithProcess("exec", args);
+}
+
+test "http_messages: requests, headers and responses from the bundled HTTP module" {
+    try expectCaseOutputWithNet("http_messages");
+}
+
+test "the HTTP module's logger writes one valid JSON object per line" {
+    const allocator = std.testing.allocator;
+    const result = try runCapture(allocator,
+        \\import "http.std.butter"
+        \\Request req := requestNew("GET", "/")
+        \\Logger log := req.log.with({"service": "api"})
+        \\log.debug("hidden", {"n": 0})
+        \\log.info("quote \" and " + chr(255) + chr(195) + chr(169), {"n": 1, "msg": "ignored", "service": "ignored"})
+        \\log.level := "error"
+        \\log.warn("hidden", {"n": 2})
+        \\log.error("shown", {"nested": {"list": [1, 2]}})
+        \\log.level := "off"
+        \\log.error("hidden", {"n": 3})
+    , &.{});
+    defer allocator.free(result.output);
+
+    const Line = struct { time: []const u8, level: []const u8, msg: []const u8, service: []const u8 };
+    const expected = [_]Line{
+        .{ .time = "", .level = "info", .msg = "quote \" and ?é", .service = "api" },
+        .{ .time = "", .level = "error", .msg = "shown", .service = "api" },
+    };
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, result.output, "\n"), '\n');
+    for (expected) |want| {
+        const line = lines.next() orelse return error.MissingLogLine;
+        const got = try std.json.parseFromSlice(Line, allocator, line, .{ .ignore_unknown_fields = true });
+        defer got.deinit();
+        try std.testing.expectEqualStrings(want.level, got.value.level);
+        try std.testing.expectEqualStrings(want.msg, got.value.msg);
+        try std.testing.expectEqualStrings(want.service, got.value.service);
+        try std.testing.expectEqual("2026-12-30T16:55:22Z".len, got.value.time.len);
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), lines.next());
 }
 
 test "json_text: parseJson/parseJsonList round-trip, large input and rejected roots" {
