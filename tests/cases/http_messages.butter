@@ -1,0 +1,79 @@
+# Requests, responses and headers from the bundled HTTP module, no network.
+import "http.std.butter"
+
+Request req := requestNew("GET", "/caf%C3%A9/a%2Fb?q=x+y&flag&e=%3D%26&q=last")
+print req.path
+print req.rawPath
+print req.query
+print len(req.id)
+
+req.headers.add("User-Agent", "test")
+req.headers.add("X-Tag", "one")
+req.headers.add("x-tag", "two")
+req.headers.add("Content-Length", "12")
+print req.headers.userAgent
+print req.headers.contentLength + 1
+print req.headers.value("X-TAG")
+print req.headers.contains("Origin")
+print req.headers.origin == ""
+
+func rejected(string method, string target) -> string {
+    try {
+        requestNew(method, target)
+        return "accepted"
+    } catch e {
+        return "${e.operation} ${e.message}"
+    }
+}
+print rejected("GET", "/%zz")
+print rejected("GET", "/%4")
+print rejected("GET", "http://example.com/")
+print rejected("G ET", "/")
+print rejected("GET", "/a b")
+
+func badHeader(string name, string value) -> string {
+    Request r := requestNew("GET", "/")
+    r.headers.add("Host", "x")
+    try {
+        r.headers.add(name, value)
+        return "accepted"
+    } catch e {
+        return "${e.operation} ${e.message}"
+    }
+}
+print badHeader("Host", "y")
+print badHeader("Content-Length", "-1")
+print badHeader("Content-Length", "99999999999999999999")
+print badHeader("Name ", "v")
+print badHeader("Name", "a\nb")
+
+req.body := "{\"n\": 1}"
+print req.jsonBody()["n"]
+req.body := "[1]"
+try {
+    req.jsonBody()
+} catch e {
+    print "${e.operation} ${e.message}"
+}
+
+Response res := respondJson({"ok": true})
+print "${res.status} ${res.headers.contentType} ${res.body}"
+res.headers.set("content-TYPE", "text/csv")
+res.headers.set("X-One", "1")
+print res.headers.contentType + " " + res.headers.value("x-one")
+print respondRedirect("/next").headers.location
+print respondError(404, "gone \"away\"").body
+
+func badResponseHeader(string name, string value) -> string {
+    Response r := respondText("")
+    try {
+        r.headers.set(name, value)
+        return "accepted"
+    } catch e {
+        return "${e.error} ${e.message}"
+    }
+}
+print badResponseHeader("X-A", "1" + chr(13) + "\nSet-Cookie: x")
+print badResponseHeader("X A", "1")
+print badResponseHeader("Connection", "keep-alive")
+print httpError(404, "x").operation

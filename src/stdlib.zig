@@ -17,6 +17,8 @@ const entries = [_]Entry{
     .{ .name = "collections.std.butter", .source = @embedFile("std/collections.std.butter") },
     .{ .name = "string.std.butter", .source = @embedFile("std/string.std.butter") },
     .{ .name = "io.std.butter", .source = @embedFile("std/io.std.butter") },
+    .{ .name = "json.std.butter", .source = @embedFile("std/json.std.butter") },
+    .{ .name = "http.std.butter", .source = @embedFile("std/http.std.butter") },
 };
 
 /// Returns the embedded source for `name` if it names a bundled standard

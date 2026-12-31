@@ -1,0 +1,32 @@
+# JSON from text. `json(bytes, count)` reads bytes from an array or a list;
+# these take a `string`. A function's return type is fixed, so there is one
+# for each root that JSON documents normally have.
+
+# The bytes of `text`, once its first one is known to be `opening`.
+func jsonTextBytes(string text, string opening) -> list {
+    list bytes
+    bool started := false
+    for i in 0..len(text) {
+        int byte := ord(text[i])
+        if !started and byte != 32 and (byte < 9 or byte > 13) {
+            started := true
+            if text[i] != opening {
+                throw Error{error: "JsonParseFailed", message: "expected JSON text starting with '${opening}'", operation: "json", path: ""}
+            }
+        }
+        push(bytes, byte)
+    }
+    return bytes
+}
+
+# The object in `text`. Anything else is a `JsonParseFailed`.
+export func parseJson(string text) -> map {
+    list bytes := jsonTextBytes(text, "{")
+    return json(bytes, len(bytes))
+}
+
+# The array in `text`. Anything else is a `JsonParseFailed`.
+export func parseJsonList(string text) -> list {
+    list bytes := jsonTextBytes(text, "[")
+    return json(bytes, len(bytes))
+}

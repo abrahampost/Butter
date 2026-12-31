@@ -320,7 +320,10 @@
                                                TypeMismatch if it isn't one)
                                                and uses ITS `index` in place
                                                of CALL's compile-time
-                                               #func_index operand, then
+                                               #func_index operand. Its own
+                                               operand is N, TypeMismatch if
+                                               the callee takes another
+                                               number of arguments. Then
                                                proceeds exactly as CALL does
                                                (functions[index]'s own arity/
                                                return_width, read at run time
@@ -504,9 +507,9 @@
                                                convention, not codepoints),
                                                else TypeMismatch.
    JSON_PARSE               ( ref count -- v )  gathers `count` bytes from
-                                               the buffer ref points at
-                                               (reusing WRITE_BYTES's own
-                                               staging area) and parses them
+                                               the buffer ref points at,
+                                               or from a list in its place,
+                                               and parses them
                                                as JSON, pushing whatever the
                                                document's root turns out to
                                                be. JsonParseFailed (with a
@@ -625,31 +628,30 @@
                                                literal (`TypeName{...}`,
                                                GRAMMAR.bnf design note 3z)
                                                compiles to.
-   FIELD_GET    #field_index  ( struct -- v )  pops struct (always a RECORD
-                                               object — compiler-verified,
-                                               never anything else reaches
-                                               here from compiled source);
-                                               pushes fields[field_index],
-                                               increffed. Unlike INDEX_GET,
-                                               this can raise no
-                                               RuntimeError at all — the
-                                               field's existence and index
-                                               are both resolved at compile
-                                               time (`SemanticError
-                                               .UnknownField` otherwise).
+   FIELD_GET    #type_index<<16|field_index
+                              ( struct -- v )  pops struct; TypeMismatch
+                                               unless it's a RECORD of type
+                                               type_index, which a value out
+                                               of a map/list may not be.
+                                               Pushes fields[field_index],
+                                               increffed. The field's
+                                               existence and index are both
+                                               resolved at compile time
+                                               (`SemanticError.UnknownField`
+                                               otherwise).
                                                What `p.field` (a struct
                                                field read) compiles to.
-   FIELD_SET    #field_index  ( struct v -- v )
-                                               increfs v, decrefs the old
+   FIELD_SET    #type_index<<16|field_index
+                              ( struct v -- v )
+                                               checks struct as FIELD_GET
+                                               does, increfs v, decrefs the old
                                                fields[field_index], stores v
                                                there, decrefs struct (this
                                                instruction's own reference to
                                                it — the record itself lives
                                                on independent of this),
-                                               pushes v back. Same "no
-                                               RuntimeError possible" story
-                                               as FIELD_GET. What `p.field :=
-                                               v` compiles to.
+                                               pushes v back. What `p.field
+                                               := v` compiles to.
 
    HALT                                       stop execution (only ever
                                                appears in the main chunk, at
@@ -983,7 +985,7 @@
    A BUNDLED STANDARD LIBRARY IS RESOLVED BY NAME, NOT PATH. Before an
    `import` path is resolved against the importing file's directory, it's
    checked against a small table of reserved `.std.butter` names (currently
-   just `"math.std.butter"`, `src/stdlib.zig`) whose source is embedded into
+   math, collections, string, io, json and http; `src/stdlib.zig`) whose source is embedded into
    the `butter` binary at build time via `@embedFile`. A hit resolves to
    that embedded source directly, with no file needing to exist on disk;
    past that lookup it's loaded and compiled exactly like any other module.
@@ -1214,9 +1216,9 @@
        section 11's)
    -------------------------------------------------------------------------- *)
 
-   `json(buffer, count)` adds JSON_PARSE: it gathers `count` bytes via the
-   same `Vm.gatherBytes`/`io_buffer` staging area WRITE_BYTES uses (section
-   9), then `src/json.zig` parses them via `std.json.parseFromSlice` into a
+   `json(buffer, count)` adds JSON_PARSE: it copies `count` bytes out of the
+   array or list into a temporary heap buffer, so a list can be any size,
+   then `src/json.zig` parses them via `std.json.parseFromSlice` into a
    `std.json.Value` tree (a throwaway scratch arena, freed immediately) and
    walks it: a JSON object becomes a map, an array a list, a string a fresh
    string value (`Value.newString`), a number an INT or FLOAT, a boolean
@@ -1226,7 +1228,8 @@
    type isn't knowable until the bytes are read. Malformed input is
    `RuntimeError.JsonParseFailed`, diagnosed via `Vm.diagnostic` with a fixed
    `cause` string (every parse failure collapses to one error before it
-   reaches the VM).
+   reaches the VM). Lists/maps nested more than 128 deep are the same error:
+   building and freeing them recurses on the native stack.
 
    `stringify(value)` adds JSON_STRINGIFY, the reverse: a recursive walk
    over `Value` (INT/FLOAT as JSON numbers, BOOL as true/false, NULL as
@@ -1977,8 +1980,8 @@
    -------------------------------------------------------------------------- *)
 
    RECORD (a fourth `value.Object.Payload` variant, alongside STRING/list/
-   map) is `{ type_name: []const u8, field_names: []const []const u8,
-   fields: []Value }`. `type_name`/`field_names` are shared, PROGRAM-owned
+   map) is `{ type_index: u32, type_name: []const u8,
+   field_names: []const []const u8, fields: []Value }`. `type_name`/`field_names` are shared, PROGRAM-owned
    slices — every instance of the same struct type points at the exact same
    two slices (borrowed from that type's own `chunk_mod.StructType` entry,
    below), never duplicated per instance; only `fields` (this instance's own
@@ -2003,14 +2006,14 @@
    which `Vm.errorValue` hardcodes rather than looking up by name.
 
    MAKE_STRUCT/FIELD_GET/FIELD_SET are documented in full in section 3,
-   above. The key structural fact those three entries lean on: NEITHER
-   FIELD_GET NOR FIELD_SET CAN RAISE A RUNTIME ERROR. This is the entire
-   payoff of a struct being a NEW, compile-time-resolved value kind rather
-   than sugar over `map`: every field name is checked exactly once, at
-   compile time (`SemanticError.UnknownField`/`NotAStruct`), so by the time
-   either opcode runs, the field is known to exist at that exact index —
-   there is no `RuntimeError.KeyNotFound` counterpart the way a bad map key
-   read has.
+   above. Every field NAME is checked exactly once, at compile time
+   (`SemanticError.UnknownField`/`NotAStruct`), so there is no
+   `RuntimeError.KeyNotFound` counterpart the way a bad map key read has.
+   The VALUE is checked when either opcode runs: a map/list element has no
+   static type, so `User u := m["x"]` compiles whatever the element holds,
+   and using `u` as a User is `TypeMismatch` if it isn't one. RECORD's
+   `type_index` is what identifies its type. THROW checks its operand the
+   same way, against `Error`.
 
    `Local.named_ref`/`FunctionInfo.return_named_ref`/`param_named_refs`
    (section 5) are how the compiler tracks "this local/parameter/return is

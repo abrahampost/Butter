@@ -231,7 +231,7 @@ pub fn main(init: std.process.Init) !void {
             // an internal error needs; its own `message` field IS the
             // message, formatted identically to how a caught one's would
             // read.
-            const message = thrown.object.payload.record.fields[1].asStringBytes().?;
+            const message = thrown.object.payload.record.fields[1].asStringBytes() orelse "uncaught error, whose message isn't a string";
             if (vm.line) |line| {
                 std.debug.print("runtime error at line {d}: {s}\n", .{ line, message });
             } else {

@@ -1318,12 +1318,46 @@ pub const Vm = struct {
     /// buffer `ref` points at into `io_buffer` as raw bytes, checking each
     /// one actually names a byte.
     fn gatherBytes(self: *Vm, ref: value_mod.ArrayRef, len: usize) RuntimeError!void {
-        for (0..len) |i| {
-            const element = self.stack[ref.base + i];
+        try toBytes(self.stack[ref.base..][0..len], self.io_buffer[0..len]);
+    }
+
+    /// The fields of a struct of type `type_index`. A map/list element can put
+    /// any value in a struct-typed variable, so this is checked on every use.
+    inline fn structFields(v: Value, type_index: u32) RuntimeError![]Value {
+        if (v != .object or v.object.payload != .record) return RuntimeError.TypeMismatch;
+        const record = v.object.payload.record;
+        if (record.type_index != type_index) return RuntimeError.TypeMismatch;
+        return record.fields;
+    }
+
+    fn toBytes(elements: []const Value, out: []u8) RuntimeError!void {
+        for (elements, out) |element, *byte| {
             if (element != .int) return RuntimeError.TypeMismatch;
             if (element.int < 0 or element.int > 255) return RuntimeError.ByteOutOfRange;
-            self.io_buffer[i] = @intCast(element.int);
+            byte.* = @intCast(element.int);
         }
+    }
+
+    /// Parses the first `count` bytes of `buffer`, an array or a list.
+    noinline fn parseJson(self: *Vm, buffer: Value, count: Value) (RuntimeError || std.mem.Allocator.Error)!Value {
+        const elements: []const Value = switch (buffer) {
+            .array_ref => |ref| blk: {
+                try checkBufferRange(ref);
+                break :blk self.stack[ref.base..][0..ref.len];
+            },
+            .object => |o| if (o.payload == .list) o.payload.list.items else return RuntimeError.TypeMismatch,
+            else => return RuntimeError.TypeMismatch,
+        };
+        if (count != .int) return RuntimeError.TypeMismatch;
+        if (count.int < 0 or count.int > elements.len) return RuntimeError.IndexOutOfBounds;
+
+        const bytes = try self.allocator.alloc(u8, @intCast(count.int));
+        defer self.allocator.free(bytes);
+        try toBytes(elements[0..bytes.len], bytes);
+        return json_mod.parse(self.allocator, bytes) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.JsonParseFailed => self.failFile(RuntimeError.JsonParseFailed, "json", "", "malformed JSON input"),
+        };
     }
 
     /// Decrefs every value still live on the stack, across every active
@@ -1520,6 +1554,7 @@ pub const Vm = struct {
         // before it allocates `fields` at all.
         @memset(fields, .null_value);
         const obj = try Object.create(self.allocator, .{ .record = .{
+            .type_index = error_type_index,
             .type_name = st.type_name,
             .field_names = st.field_names,
             .fields = fields,
@@ -1828,6 +1863,7 @@ pub const Vm = struct {
                 @memcpy(fields, self.stack[self.sp - n .. self.sp]);
                 self.sp -= n;
                 const obj = try Object.create(self.allocator, .{ .record = .{
+                    .type_index = instr.operand,
                     .type_name = st.type_name,
                     .field_names = st.field_names,
                     .fields = fields,
@@ -1840,14 +1876,8 @@ pub const Vm = struct {
             .field_get => {
                 const container = try self.pop();
                 defer container.decref(self.allocator);
-                // Compiler-verified: `container` is always a `.record` with
-                // at least `instr.operand + 1` fields — a wrong field name
-                // or a non-struct base is always a compile error
-                // (`SemanticError.UnknownField`/`NotAStruct`), never reaches
-                // here (ISA.bnf section 19) — unlike INDEX_GET's map-key
-                // lookup, there is no `RuntimeError` this instruction can
-                // raise.
-                const v = container.object.payload.record.fields[instr.operand];
+                const field = chunk_mod.unpackFieldOperand(instr.operand);
+                const v = (try structFields(container, field.type_index))[field.field_index];
                 v.incref();
                 try self.push(v);
                 instr = ex.chunk.code.items[ex.ip];
@@ -1861,9 +1891,10 @@ pub const Vm = struct {
                 errdefer v.decref(self.allocator); // undo the copy we're about to store, if push fails
                 const container = try self.pop();
                 defer container.decref(self.allocator);
-                const fields = container.object.payload.record.fields;
-                fields[instr.operand].decref(self.allocator);
-                fields[instr.operand] = v;
+                const field = chunk_mod.unpackFieldOperand(instr.operand);
+                const fields = try structFields(container, field.type_index);
+                fields[field.field_index].decref(self.allocator);
+                fields[field.field_index] = v;
                 try self.push(v);
                 instr = ex.chunk.code.items[ex.ip];
                 ex.ip += 1;
@@ -2006,27 +2037,11 @@ pub const Vm = struct {
             // ---- JSON (ISA.bnf section 12) ----
 
             .json_parse => {
-                const count_val = try self.pop();
-                const ref_val = try self.pop();
-                if (count_val != .int or ref_val != .array_ref) {
-                    // Past this check neither can be a heap object, so this
-                    // is the only path that has to release them — same
-                    // reasoning as LOAD_INDEX above.
-                    count_val.decref(self.allocator);
-                    ref_val.decref(self.allocator);
-                    return RuntimeError.TypeMismatch;
-                }
-                const ref = ref_val.array_ref;
-                try checkBufferRange(ref);
-                if (count_val.int < 0 or count_val.int > ref.len) return RuntimeError.IndexOutOfBounds;
-                const n: usize = @intCast(count_val.int);
-
-                try self.gatherBytes(ref, n);
-                const result = json_mod.parse(self.allocator, self.io_buffer[0..n]) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.JsonParseFailed => return self.failFile(RuntimeError.JsonParseFailed, "json", "", "malformed JSON input"),
-                };
-                try self.push(result);
+                const count = try self.pop();
+                const buffer = try self.pop();
+                defer count.decref(self.allocator);
+                defer buffer.decref(self.allocator);
+                try self.push(try self.parseJson(buffer, count));
             },
 
             .json_stringify => {
@@ -2536,7 +2551,13 @@ pub const Vm = struct {
             .call_value => {
                 if (ex.frame_count >= frames_max) return RuntimeError.CallStackOverflow;
                 const fn_value = try self.pop();
+                // A map/list element can put any value in a func-typed local.
+                if (fn_value != .function) {
+                    fn_value.decref(self.allocator);
+                    return RuntimeError.TypeMismatch;
+                }
                 const func = &ex.program.functions[fn_value.function.index];
+                if (func.arity != instr.operand) return RuntimeError.TypeMismatch;
                 ex.frames[ex.frame_count] = .{ .chunk = ex.chunk, .ip = ex.ip, .bp = ex.bp, .return_width = ex.return_width };
                 ex.frame_count += 1;
                 ex.bp = self.sp - func.arity;
@@ -2715,6 +2736,10 @@ pub const Vm = struct {
             // handler binds is exactly the one the program built.
             .throw => {
                 const val = try self.pop();
+                _ = structFields(val, error_type_index) catch |err| {
+                    val.decref(self.allocator);
+                    return err;
+                };
                 if (ex.handler_count == 0) {
                     // No handler anywhere on the stack: hand the value to
                     // whoever called `run` the same way an uncaught

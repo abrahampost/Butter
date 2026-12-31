@@ -52,13 +52,15 @@ pub const ValueType = enum {
 };
 
 /// The structural signature a `func(paramTypes) returnType` type names
-/// (design note 3ad). Restricted to plain scalars in `param_types`/
-/// `return_type` — never `.named` or nested `.func` — so two signatures
-/// can be compared structurally with plain `==`, no name resolution
-/// needed.
+/// (design note 3ad). Never holds a nested `.func`. A `.named` entry's
+/// struct/enum name travels alongside it; type names are unique across a
+/// program, so two signatures compare by name with no resolution needed.
 pub const FuncSig = struct {
     param_types: []const ValueType,
+    /// Parallel to `param_types`; null for anything but `.named`.
+    param_named_types: []const ?[]const u8,
     return_type: ValueType,
+    return_named_type: ?[]const u8 = null,
 };
 
 pub const UnaryOp = enum {

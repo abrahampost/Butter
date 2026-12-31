@@ -1,0 +1,29 @@
+/café/a/b
+/caf%C3%A9/a%2Fb
+{"q": "last", "flag": "", "e": "=&"}
+16
+test
+13
+one, two
+false
+true
+400 malformed percent-encoding
+400 malformed percent-encoding
+400 malformed request target
+400 malformed method
+400 malformed request target
+400 repeated Host header
+400 malformed Content-Length
+413 request body too large
+400 malformed header
+400 malformed header
+1
+400 the request body must be a JSON object
+200 application/json {"ok":true}
+text/csv 1
+/next
+{"status":404,"error":"gone \"away\""}
+InvalidHeader malformed response header
+InvalidHeader malformed response header
+InvalidHeader the server writes the Connection header itself
+404

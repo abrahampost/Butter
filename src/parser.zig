@@ -516,31 +516,32 @@ pub const Parser = struct {
     /// NOT the same shape as `functionDeclaration`'s own header (no name, no
     /// '->'): there is nothing to name and no block to follow, just a bare
     /// structural signature, e.g. `func(int, int) bool`. Every parameter/
-    /// return type inside is restricted to a plain scalar
-    /// (int/float/bool/string/map/list) — neither a struct/enum name nor a
-    /// nested function type is allowed here, so that two signatures can
-    /// always be compared structurally with no name resolution
-    /// (compiler.zig's `funcSigEqual`/`funcSigMatchesInfo`).
+    /// return type inside is a scalar, map, list, or struct/enum name —
+    /// never an array or a nested function type.
     fn parseFuncType(self: *Parser) Error!ParsedType {
         _ = self.advance(); // 'func'
         _ = try self.expect(.lparen, "expected '(' after 'func'");
         var param_types: std.ArrayList(ast.ValueType) = .empty;
+        var param_named_types: std.ArrayList(?[]const u8) = .empty;
         if (!self.check(.rparen)) {
             while (true) {
                 const pt = try self.parseType();
-                if (pt.type == .func or pt.type == .named) return self.fail("a function type's parameters must be a plain scalar type (int, float, bool, string, map, or list)");
+                if (pt.type == .func) return self.fail("a function type's parameters can't be function-typed");
                 try param_types.append(self.allocator(), pt.type);
+                try param_named_types.append(self.allocator(), pt.named_type);
                 if (!self.match(.comma)) break;
             }
         }
         _ = try self.expect(.rparen, "expected ')' after function-type parameter list");
         const ret = try self.parseType();
-        if (ret.type == .func or ret.type == .named) return self.fail("a function type's return type must be a plain scalar type (int, float, bool, string, map, or list)");
+        if (ret.type == .func) return self.fail("a function type's return type can't be function-typed");
 
         const sig = try self.allocator().create(ast.FuncSig);
         sig.* = .{
             .param_types = try param_types.toOwnedSlice(self.allocator()),
+            .param_named_types = try param_named_types.toOwnedSlice(self.allocator()),
             .return_type = ret.type,
+            .return_named_type = ret.named_type,
         };
         return .{ .type = .func, .func_sig = sig };
     }
@@ -1551,13 +1552,14 @@ pub const Parser = struct {
 
     /// <json-expr> ::= 'json' '(' IDENTIFIER ',' <expression> ')'
     ///
-    /// The buffer is a bare identifier, the same restriction `read`'s
-    /// destination and `write`'s buffer form have and for the same reason:
-    /// arrays still aren't first-class (GRAMMAR.bnf design note 3e).
+    /// The buffer is a bare identifier naming an array or a list, the same
+    /// restriction `read`'s destination and `write`'s buffer form have and
+    /// for the same reason: arrays aren't first-class (GRAMMAR.bnf design
+    /// note 3e).
     fn jsonExpr(self: *Parser) Error!*ast.Expr {
         _ = self.advance(); // 'json'
         _ = try self.expect(.lparen, "expected '(' after 'json'");
-        const name_tok = try self.expect(.identifier, "expected a buffer (array) name to parse");
+        const name_tok = try self.expect(.identifier, "expected a buffer (array or list) name to parse");
         _ = try self.expect(.comma, "expected ',' after the buffer name");
         const count = try self.expression();
         _ = try self.expect(.rparen, "expected ')' after the byte count");
@@ -3163,8 +3165,18 @@ test "a top-level func-typed variable declaration is distinguished from a functi
     try std.testing.expectEqual(@as(usize, 1), d.func_sig.?.param_types.len);
 }
 
-test "a function type's parameters can't be struct/enum-typed" {
-    try expectParseError("func(Point) bool wrong\n");
+test "a function type's parameters and return type can name structs/enums" {
+    const allocator = std.testing.allocator;
+    var result = try parseProgramSource(allocator, "func(Point, int) Shape f := g\n");
+    defer result.parser.deinit();
+    const sig = result.program[0].kind.var_decl.func_sig.?;
+    try std.testing.expectEqualStrings("Point", sig.param_named_types[0].?);
+    try std.testing.expectEqual(@as(?[]const u8, null), sig.param_named_types[1]);
+    try std.testing.expectEqualStrings("Shape", sig.return_named_type.?);
+}
+
+test "a function type's parameters can't be function-typed" {
+    try expectParseError("func(func(int) int) bool wrong\n");
 }
 
 test "a function type's return type can't itself be function-typed" {

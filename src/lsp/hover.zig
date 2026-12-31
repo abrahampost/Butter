@@ -152,9 +152,10 @@ fn writeType(w: *std.Io.Writer, t: ast.ValueType, named_type: ?[]const u8, func_
             if (func_sig) |sig| {
                 for (sig.param_types, 0..) |pt, i| {
                     if (i > 0) try w.writeAll(",");
-                    try writeType(w, pt, null, null);
+                    try writeType(w, pt, sig.param_named_types[i], null);
                 }
-                try w.print(") {s}", .{@tagName(sig.return_type)});
+                try w.writeAll(") ");
+                try writeType(w, sig.return_type, sig.return_named_type, null);
             } else {
                 try w.writeAll(")");
             }

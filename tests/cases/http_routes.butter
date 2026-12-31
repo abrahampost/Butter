@@ -1,0 +1,105 @@
+# Routing, middleware and error handling from the bundled HTTP module, through
+# `handle`, so no network is involved.
+import "http.std.butter"
+
+func home(Request req) -> Response {
+    return respondText("home")
+}
+func getUser(Request req) -> Response {
+    return respondText("user ${req.params["id"]} by ${req.state["by"]}")
+}
+func me(Request req) -> Response {
+    return respondText("me")
+}
+func createUser(Request req) -> Response {
+    map user := req.jsonBody()
+    Response res := respondJson({"name": user["name"], "app": req.shared["name"]})
+    res.status := 201
+    return res
+}
+func crash(Request req) -> Response {
+    return respondText("${1 / 0}")
+}
+func teapot(Request req) -> Response {
+    throw httpError(418, "short and stout")
+}
+func forgets(Request req) -> Response {
+}
+func badStatus(Request req) -> Response {
+    return respond(99, "", "")
+}
+func splits(Request req) -> Response {
+    return respondRedirect(req.query["to"])
+}
+
+func outer(Request req, Next next) -> Response {
+    req.state["by"] := "outer"
+    Response res := next.run(req)
+    res.headers.set("X-Trace", res.headers.value("X-Trace") + "outer")
+    return res
+}
+func inner(Request req, Next next) -> Response {
+    if has(req.query, "deny") {
+        return respondError(401, "denied")
+    }
+    req.state["by"] := req.state["by"] + "+inner"
+    Response res := next.run(req)
+    res.headers.set("X-Trace", "inner,")
+    return res
+}
+
+App app := appNew()
+app.log.level := "off"
+app.shared["name"] := "demo"
+app.use(outer).use(inner)
+app.get("/", home)
+app.get("/users/:id", getUser)
+app.get("/users/me", me)
+app.post("/users", createUser)
+app.del("/users/:id", me)
+app.get("/crash", crash)
+app.get("/teapot", teapot)
+app.get("/forgets", forgets)
+app.get("/bad-status", badStatus)
+app.get("/go", splits)
+
+func show(App app, string method, string target, string body) -> int {
+    Request req := requestNew(method, target)
+    req.body := body
+    Response res := app.handle(req)
+    print "${method} ${target} -> ${res.status} ${res.body} [${res.headers.value("X-Trace")}] ${res.headers.value("Allow")}"
+    return res.status
+}
+show(app, "GET", "/", "")
+show(app, "HEAD", "/", "")
+show(app, "GET", "/users/7", "")
+show(app, "GET", "/users/a%2Fb", "")
+show(app, "GET", "/users/me", "")
+show(app, "GET", "/users/", "")
+show(app, "DELETE", "/users/me", "")
+show(app, "PUT", "/users/7", "")
+show(app, "GET", "/nope", "")
+show(app, "GET", "/users/7?deny", "")
+show(app, "POST", "/users", "{\"name\": \"Ada\"}")
+show(app, "POST", "/users", "{")
+show(app, "POST", "/users", "{}")
+show(app, "GET", "/crash", "")
+show(app, "GET", "/teapot", "")
+show(app, "GET", "/forgets", "")
+show(app, "GET", "/bad-status", "")
+show(app, "GET", "/go?to=/next", "")
+show(app, "GET", "/go?to=/%0d%0aSet-Cookie:x", "")
+
+func addRoute(App app, string method, string path) -> string {
+    try {
+        app.route(method, path, home)
+        return "added"
+    } catch e {
+        return "${e.error} ${e.message}"
+    }
+}
+print addRoute(app, "GET", "/users/:name")
+print addRoute(app, "GET", "users")
+print addRoute(app, "GET", "/a/:x/:x")
+print addRoute(app, "HEAD", "/a")
+print addRoute(app, "PATCH", "/users/:id")

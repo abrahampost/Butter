@@ -1,0 +1,24 @@
+GET / -> 200 home [inner,outer] 
+HEAD / -> 200 home [inner,outer] 
+GET /users/7 -> 200 user 7 by outer+inner [inner,outer] 
+GET /users/a%2Fb -> 200 user a/b by outer+inner [inner,outer] 
+GET /users/me -> 200 me [inner,outer] 
+GET /users/ -> 404 {"status":404,"error":"not found"} [inner,outer] 
+DELETE /users/me -> 200 me [inner,outer] 
+PUT /users/7 -> 405 {"status":405,"error":"method not allowed"} [inner,outer] GET, DELETE, HEAD
+GET /nope -> 404 {"status":404,"error":"not found"} [inner,outer] 
+GET /users/7?deny -> 401 {"status":401,"error":"denied"} [outer] 
+POST /users -> 201 {"name":"Ada","app":"demo"} [inner,outer] 
+POST /users -> 400 {"status":400,"error":"the request body must be a JSON object"} [] 
+POST /users -> 500 {"status":500,"error":"internal server error"} [] 
+GET /crash -> 500 {"status":500,"error":"internal server error"} [] 
+GET /teapot -> 418 {"status":418,"error":"short and stout"} [] 
+GET /forgets -> 500 {"status":500,"error":"internal server error"} [] 
+GET /bad-status -> 500 {"status":500,"error":"internal server error"} [] 
+GET /go?to=/next -> 303  [inner,outer] 
+GET /go?to=/%0d%0aSet-Cookie:x -> 500 {"status":500,"error":"internal server error"} [] 
+InvalidRoute route 'GET /users/:name' was already added
+InvalidRoute route 'users' must start with '/'
+InvalidRoute route '/a/:x/:x' has an unnamed or repeated parameter
+InvalidRoute can't add a route for method 'HEAD'
+added

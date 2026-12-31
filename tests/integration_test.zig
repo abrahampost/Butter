@@ -278,7 +278,7 @@ fn expectCaseOutputWithNet(comptime name: []const u8) !void {
     defer out.deinit();
 
     var vm = butter.vm.Vm.init(allocator);
-    try vm.run(&compiled, .{ .out = &out.writer, .args = &.{port}, .net = io });
+    try vm.run(&compiled, .{ .out = &out.writer, .args = &.{port}, .net = io, .clock = io });
 
     try std.testing.expectEqualStrings(expected, out.written());
 }
@@ -303,7 +303,7 @@ fn runCapture(allocator: std.mem.Allocator, source: []const u8, args: []const []
     defer out.deinit();
 
     var vm = butter.vm.Vm.init(allocator);
-    try vm.run(&compiled, .{ .out = &out.writer, .args = args });
+    try vm.run(&compiled, .{ .out = &out.writer, .args = args, .clock = std.testing.io });
 
     return .{ .output = try out.toOwnedSlice(), .exit_code = vm.exit_code };
 }
@@ -451,6 +451,187 @@ test "exec: spawns a real process and captures stdout/stderr/exit_code" {
         &.{ "/bin/sh", "-c", "printf %s hello; printf %s world 1>&2; exit 7" };
 
     try expectCaseOutputWithProcess("exec", args);
+}
+
+test "http_messages: requests, headers and responses from the bundled HTTP module" {
+    try expectCaseOutputWithNet("http_messages");
+}
+
+test "http_routes: routing, middleware and errors through handle" {
+    try expectCaseOutputWithNet("http_routes");
+}
+
+fn runOnThread(vm: *butter.vm.Vm, program: anytype, host: butter.vm.Host, failure: *?anyerror) void {
+    vm.run(program, host) catch |err| {
+        failure.* = err;
+    };
+}
+
+/// What a raw client sends, and what the reply must be. `body` is compared
+/// exactly unless null; `contains` may appear anywhere in the reply.
+const Exchange = struct {
+    send: []const u8,
+    status: []const u8,
+    body: ?[]const u8 = null,
+    contains: []const u8 = "",
+
+    fn run(self: Exchange, io: std.Io, address: std.Io.net.IpAddress) !void {
+        const allocator = std.testing.allocator;
+        var attempt: usize = 0;
+        const stream = while (true) : (attempt += 1) {
+            break address.connect(io, .{ .mode = .stream, .protocol = .tcp }) catch |err| {
+                if (attempt == 100) return err;
+                try io.sleep(.fromMilliseconds(20), .awake);
+                continue;
+            };
+        };
+        defer stream.close(io);
+        var write_buffer: [1024]u8 = undefined;
+        var writer = stream.writer(io, &write_buffer);
+        try writer.interface.writeAll(self.send);
+        try writer.interface.flush();
+        var read_buffer: [1024]u8 = undefined;
+        var reader = stream.reader(io, &read_buffer);
+        const reply = try reader.interface.allocRemaining(allocator, .limited(4096));
+        defer allocator.free(reply);
+
+        const line_end = std.mem.indexOf(u8, reply, "\r\n") orelse reply.len;
+        try std.testing.expectEqualStrings(self.status, reply[0..line_end]);
+        if (std.mem.indexOf(u8, reply, self.contains) == null) {
+            std.debug.print("reply lacks '{s}':\n{s}\n", .{ self.contains, reply });
+            return error.TestUnexpectedResult;
+        }
+        if (self.body) |body| {
+            const head_end = std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.MissingBlankLine;
+            try std.testing.expectEqualStrings(body, reply[head_end + 4 ..]);
+        }
+    }
+};
+
+test "http_server: raw requests over a socket, valid and malformed" {
+    const exchanges = [_]Exchange{
+        .{ .send = "GET /echo?a=1 HTTP/1.1\r\nHost: x\r\n\r\n", .status = "HTTP/1.1 200 OK", .body = "GET a=1 []", .contains = "\r\nX-Extra: yes\r\n" },
+        .{ .send = "POST /echo HTTP/1.1\r\nhost:x\r\nCONTENT-LENGTH: 5\r\n\r\nhello and more", .status = "HTTP/1.1 200 OK", .body = "POST a= [hello]" },
+        .{ .send = "HEAD /echo HTTP/1.1\r\nHost: x\r\n\r\n", .status = "HTTP/1.1 200 OK", .body = "", .contains = "\r\nContent-Length: 10\r\n" },
+        .{ .send = "GET /echo HTTP/1.0\r\n\r\n", .status = "HTTP/1.1 200 OK", .body = "GET a= []", .contains = "\r\nConnection: close\r\n" },
+        .{ .send = "POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 1001\r\n\r\n", .status = "HTTP/1.1 413 Content Too Large", .contains = "request body too large" },
+        // Told to go ahead, but the body never comes.
+        .{ .send = "POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n", .status = "HTTP/1.1 100 Continue", .body = "" },
+        .{ .send = "GET /empty HTTP/1.1\r\nHost: x\r\n\r\n", .status = "HTTP/1.1 204 No Content", .body = "" },
+        .{ .send = "GET /echo HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 400 Bad Request", .contains = "missing Host" },
+        .{ .send = "GET /echo HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n", .status = "HTTP/1.1 400 Bad Request", .contains = "repeated Host" },
+        .{ .send = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab", .status = "HTTP/1.1 400 Bad Request", .contains = "repeated Content-Length" },
+        .{ .send = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", .status = "HTTP/1.1 400 Bad Request", .contains = "chunked" },
+        .{ .send = "GET /echo HTTP/1.1\r\nHost : x\r\n\r\n", .status = "HTTP/1.1 400 Bad Request", .contains = "malformed header" },
+        .{ .send = "GET /echo HTTP/2\r\nHost: x\r\n\r\n", .status = "HTTP/1.1 505 HTTP Version Not Supported" },
+        .{ .send = "GET /" ++ "a" ** 600 ++ " HTTP/1.1\r\nHost: x\r\n\r\n", .status = "HTTP/1.1 431 Request Header Fields Too Large" },
+        .{ .send = "nonsense\r\n\r\n", .status = "HTTP/1.1 400 Bad Request", .contains = "malformed request line" },
+        // The client goes silent partway through, then never sends anything.
+        .{ .send = "GET /echo HT", .status = "" },
+        .{ .send = "", .status = "" },
+        .{ .send = "GET /echo HTTP/1.1\r\nHost: x\r\n\r\n", .status = "HTTP/1.1 200 OK", .body = "GET a= []" },
+    };
+
+    const source =
+        \\import "http.std.butter"
+        \\func echo(Request req) -> Response {
+        \\    string a := ""
+        \\    if has(req.query, "a") { a := req.query["a"] }
+        \\    Response res := respondText("${req.method} a=${a} [${req.body}]")
+        \\    res.headers.set("X-Extra", "yes")
+        \\    return res
+        \\}
+        \\func empty(Request req) -> Response { return respond(204, "", "") }
+        \\App app := appNew()
+        \\app.log.level := "warn"
+        \\app.timeoutMs := 200
+        \\app.maxHeadBytes := 500
+        \\app.maxBodyBytes := 1000
+        \\app.get("/echo", echo)
+        \\app.post("/echo", echo)
+        \\app.get("/empty", empty)
+        \\int listener := listen(int(args[0]))
+        \\for i in 0..int(args[1]) { app.serveOne(listener) }
+        \\close listener
+    ;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const any_port: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var probe = try any_port.listen(io, .{});
+    const port = probe.socket.address.getPort();
+    probe.deinit(io);
+    var port_buf: [5]u8 = undefined;
+    const port_text = try std.fmt.bufPrint(&port_buf, "{d}", .{port});
+
+    var loader = butter.module.Loader.init(allocator, io, std.Io.Dir.cwd());
+    defer loader.deinit();
+    const entry = try loader.loadEntry(source, "<test>", ".");
+    const modules = try butter.module.toCompilerUnits(loader.allocator(), loader.order.items, entry);
+    var compiler = butter.compiler.Compiler.init(allocator);
+    defer compiler.deinit();
+    var compiled = try compiler.compileModules(modules.entry_index, modules.units);
+    defer compiled.deinit(allocator);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var vm = butter.vm.Vm.init(allocator);
+    var failure: ?anyerror = null;
+    const args: []const []const u8 = &.{ port_text, std.fmt.comptimePrint("{d}", .{exchanges.len}) };
+    const host: butter.vm.Host = .{ .out = &out.writer, .args = args, .net = io, .clock = io };
+    const thread = try std.Thread.spawn(.{}, runOnThread, .{ &vm, &compiled, host, &failure });
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    // Every exchange runs even after a failure: the server waits for them all.
+    var first_error: ?anyerror = null;
+    for (exchanges, 0..) |exchange, i| exchange.run(io, address) catch |err| {
+        std.debug.print("exchange {d} failed: {t}\n", .{ i, err });
+        if (first_error == null) first_error = err;
+    };
+    thread.join();
+    if (first_error) |err| return err;
+    try std.testing.expectEqual(@as(?anyerror, null), failure);
+    // The two clients that stopped partway each get a warning; the one that
+    // sent nothing doesn't.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "\n"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "SocketTimeout"));
+}
+
+test "the HTTP module's logger writes one valid JSON object per line" {
+    const allocator = std.testing.allocator;
+    const result = try runCapture(allocator,
+        \\import "http.std.butter"
+        \\Request req := requestNew("GET", "/")
+        \\Logger log := req.log.with({"service": "api"})
+        \\log.debug("hidden", {"n": 0})
+        \\log.info("quote \" and " + chr(255) + chr(195) + chr(169), {"n": 1, "msg": "ignored", "service": "ignored"})
+        \\log.level := "error"
+        \\log.warn("hidden", {"n": 2})
+        \\log.error("shown", {"nested": {"list": [1, 2]}})
+        \\log.level := "off"
+        \\log.error("hidden", {"n": 3})
+    , &.{});
+    defer allocator.free(result.output);
+
+    const Line = struct { time: []const u8, level: []const u8, msg: []const u8, service: []const u8 };
+    const expected = [_]Line{
+        .{ .time = "", .level = "info", .msg = "quote \" and ?é", .service = "api" },
+        .{ .time = "", .level = "error", .msg = "shown", .service = "api" },
+    };
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, result.output, "\n"), '\n');
+    for (expected) |want| {
+        const line = lines.next() orelse return error.MissingLogLine;
+        const got = try std.json.parseFromSlice(Line, allocator, line, .{ .ignore_unknown_fields = true });
+        defer got.deinit();
+        try std.testing.expectEqualStrings(want.level, got.value.level);
+        try std.testing.expectEqualStrings(want.msg, got.value.msg);
+        try std.testing.expectEqualStrings(want.service, got.value.service);
+        try std.testing.expectEqual("2026-12-30T16:55:22Z".len, got.value.time.len);
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), lines.next());
+}
+
+test "json_text: parseJson/parseJsonList round-trip, large input and rejected roots" {
+    try expectCaseOutput("json_text");
 }
 
 test "sockets: loopback connections, timeouts, and every socket error" {

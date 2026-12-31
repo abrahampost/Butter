@@ -153,9 +153,8 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
    notes 3z, 3aa) — resolved by the compiler, never validated by this
    grammar or the parser. <func-type> names a function VALUE's type (design
    note 3ad) — deliberately NOT <function-decl>'s own shape (no name, no
-   '->'): every type inside it is restricted to a plain scalar (this same
-   <type> production minus IDENTIFIER and <func-type> itself — no nesting,
-   no struct/enum). *)
+   '->'): every type inside it is this same <type> production minus
+   <func-type> itself — no nesting. *)
 <type>              ::= 'int' | 'float' | 'bool' | 'string' | 'map' | 'list'
                       | IDENTIFIER | <func-type>
 
@@ -444,9 +443,10 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
      above still holds unchanged). A bare reference to a declared function's
      own name (not followed by '(') is a value of this type.
    - Every type inside a <func-type> — each parameter and the return type —
-     is restricted to a plain scalar: int/float/bool/string/map/list. Never
-     a struct/enum name and never a nested <func-type>, so that two
-     signatures compare purely structurally, with no name resolution.
+     is int/float/bool/string/map/list or a struct/enum name, never a nested
+     <func-type>. Struct/enum names are unique across a program, so two
+     signatures match when their types and names do. A name must be declared
+     and visible where the <func-type> is written.
    - A function is usable as a value only if it ALSO has no array-typed
      parameter and no array return type (an array-shaped signature has no
      way to appear in a <func-type> in the first place). Referencing an
@@ -590,7 +590,7 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
      an ordinary string literal, an `import` path, and a map-literal key. *)
 
 (* --- JSON ---
-   - `json(buf, count)` parses `count` bytes of an `int` buffer as JSON text
+   - `json(buf, count)` parses `count` bytes of an `int` array or `list` as JSON text
      and evaluates to whatever the document's root turns out to be (number,
      bool, null, string, list, or map) — a special form, not an ordinary
      `func`, because its result type isn't fixed at compile time. Malformed
@@ -1064,9 +1064,9 @@ OP           ::= '+' | '-' | '*' | '**' | '/' | '%'
      operations — see the Fields/Enums shared design note below for how a
      `.` is disambiguated from an enum variant reference. Both are fully
      resolved at compile time (the field's index AND its declared type are
-     both known before any code is emitted for them) — unlike bracket-
-     indexing a map/list, NO runtime error is possible from a field
-     read/write once it compiles at all.
+     both known before any code is emitted for them). The one runtime error
+     possible is `TypeMismatch`, when a map/list element that isn't this
+     struct type was put in a variable declared as one.
    - `==`/`!=` between two struct values compare by POINTER IDENTITY only
      (never deep), the exact same rule `map`/`list` already follow — no
      special case for structs. *)
