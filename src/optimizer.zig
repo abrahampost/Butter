@@ -75,18 +75,21 @@ fn optimizeStmts(allocator: std.mem.Allocator, stmts: []ast.Stmt) std.mem.Alloca
 }
 
 /// Whether `stmt` provably never falls through to whatever follows it —
-/// Butter has no `break`/`continue` (GRAMMAR.bnf), so the only ways out of
-/// a statement's normal flow are `return`/`exit`/`throw` themselves, an
-/// `if`/`else` where BOTH branches always terminate, or a block whose own
-/// (already-compacted) last statement always terminates. Deliberately
-/// conservative beyond that: a `while true { ... }` with no way out is, in
-/// fact, never falling through either, but treating it as a terminator
-/// risks subtle mistakes for little payoff, so it isn't one here; neither
-/// is `try`/`catch`, since "does this always terminate" would have to
-/// reason about exactly which statements inside `body` can throw.
+/// the only ways out of a statement's normal flow are `return`/`exit`/
+/// `throw`/`break`/`continue` themselves (design note 3ag for the latter
+/// two — like the first three, neither ever falls through to a following
+/// sibling statement, though unlike them they still eventually resume
+/// execution elsewhere, just not here), an `if`/`else` where BOTH branches
+/// always terminate, or a block whose own (already-compacted) last
+/// statement always terminates. Deliberately conservative beyond that: a
+/// `while true { ... }` with no way out is, in fact, never falling through
+/// either, but treating it as a terminator risks subtle mistakes for
+/// little payoff, so it isn't one here; neither is `try`/`catch`, since
+/// "does this always terminate" would have to reason about exactly which
+/// statements inside `body` can throw.
 fn alwaysTerminates(stmt: ast.Stmt) bool {
     return switch (stmt.kind) {
-        .return_stmt, .exit_stmt, .throw_stmt => true,
+        .return_stmt, .exit_stmt, .throw_stmt, .break_stmt, .continue_stmt => true,
         .block => |stmts| stmts.len > 0 and alwaysTerminates(stmts[stmts.len - 1]),
         .if_stmt => |i| i.else_branch != null and alwaysTerminates(i.then_branch.*) and alwaysTerminates(i.else_branch.?.*),
         else => false,
@@ -113,6 +116,7 @@ fn optimizeStmt(allocator: std.mem.Allocator, stmt: *ast.Stmt) std.mem.Allocator
             t.handler = try optimizeStmts(allocator, t.handler);
         },
         .import_stmt, .struct_decl, .enum_decl => {},
+        .break_stmt, .continue_stmt => {},
     }
 }
 
@@ -137,9 +141,10 @@ fn optimizeIf(allocator: std.mem.Allocator, stmt: *ast.Stmt, i: *ast.StmtKind.If
 /// body can never run even once (it's a fresh constant, not something a
 /// prior iteration could have changed — there is no prior iteration) — the
 /// whole loop is dead, replaced with an empty `.block`. A `cond` that folds
-/// to literal `true` is left alone: it's a legitimate (and, with no
-/// `break`, perpetual short of `return`/`exit`/`throw`/an uncaught error)
-/// loop, already as cheap to re-check each pass as a `PUSH_TRUE` gets.
+/// to literal `true` is left alone: whether it ever exits depends on
+/// `break`/`return`/`exit`/`throw`/an uncaught error somewhere in `body`,
+/// which this pass doesn't try to prove one way or the other — already as
+/// cheap to re-check each pass as a `PUSH_TRUE` gets, regardless.
 fn optimizeWhile(allocator: std.mem.Allocator, stmt: *ast.Stmt, w: *ast.StmtKind.While) std.mem.Allocator.Error!void {
     try optimizeExpr(allocator, w.condition);
     try optimizeStmt(allocator, w.body);
@@ -246,9 +251,9 @@ fn optimizeExpr(allocator: std.mem.Allocator, expr: *ast.Expr) std.mem.Allocator
             try optimizeExpr(allocator, h.map);
             try optimizeExpr(allocator, h.key);
         },
-        .map_delete => |d| {
-            try optimizeExpr(allocator, d.map);
-            try optimizeExpr(allocator, d.key);
+        .delete => |d| {
+            try optimizeExpr(allocator, d.container);
+            try optimizeExpr(allocator, d.key_or_index);
         },
         .map_keys => |m| try optimizeExpr(allocator, m),
         .json_parse => |j| try optimizeExpr(allocator, j.count),
@@ -268,6 +273,20 @@ fn optimizeExpr(allocator: std.mem.Allocator, expr: *ast.Expr) std.mem.Allocator
         .exec => |x| {
             try optimizeExpr(allocator, x.command);
             try optimizeExpr(allocator, x.args);
+            if (x.input) |input| try optimizeExpr(allocator, input);
+        },
+        .listen => |l| {
+            if (l.host) |host| try optimizeExpr(allocator, host);
+            try optimizeExpr(allocator, l.port);
+        },
+        .accept => |x| {
+            try optimizeExpr(allocator, x.listener);
+            if (x.timeout) |timeout| try optimizeExpr(allocator, timeout);
+        },
+        .connect => |x| {
+            try optimizeExpr(allocator, x.host);
+            try optimizeExpr(allocator, x.port);
+            if (x.timeout) |timeout| try optimizeExpr(allocator, timeout);
         },
         .random_range => |r| {
             try optimizeExpr(allocator, r.start);

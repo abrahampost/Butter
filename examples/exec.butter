@@ -1,4 +1,5 @@
-# exec(command, args): spawning a real child process and capturing its
+# exec(command, args) / exec(command, args, input): spawning a real child
+# process, optionally piping bytes into its stdin, and capturing its
 # stdout/stderr/exit_code (GRAMMAR.bnf design note 3x, ISA.bnf section 17).
 #
 #   zig build run -- examples/exec.butter
@@ -10,18 +11,30 @@
 # same case Windows itself does) rather than hardcoding just one.
 string cmd
 list cmd_args
+string echo_cmd
+list echo_args
 if hasenv("WINDIR") {
     cmd := "cmd.exe"
     cmd_args := ["/C", "echo hello from butter exec"]
+    echo_cmd := "powershell"
+    echo_args := ["-NoProfile", "-Command", "[Console]::Out.Write([Console]::In.ReadToEnd())"]
 } else {
     cmd := "/bin/sh"
     cmd_args := ["-c", "echo hello from butter exec"]
+    echo_cmd := "cat"
+    echo_args := []
 }
 
 map result := exec(cmd, cmd_args)
 print "stdout: " + result["stdout"]
 print "stderr: " + result["stderr"]
 print "exit_code: " + stringify(result["exit_code"])
+
+# The optional third argument is written to the child's stdin, then the
+# pipe is closed so the child sees EOF — `cat`/`Console.In.ReadToEnd()`
+# read everything offered and write it straight back out.
+map echoed := exec(echo_cmd, echo_args, "piped in as stdin")
+print "echoed: " + echoed["stdout"]
 
 # A program that can't be started is a catchable ProcessSpawnFailed, not a
 # crash — the same "genuine failure, not a silent false" shape

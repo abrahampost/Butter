@@ -7,16 +7,20 @@
 //!     butter --disassemble path/to/program.butter
 //!     butter --disassemble --stdin < path/to/program.butter
 //!     butter path/to/program.butter -- foo bar   (program sees `args` == ["foo", "bar"])
+//!     butter --version
 
 const std = @import("std");
 const butter = @import("butter");
+const build_options = @import("build_options");
 
 const usage =
     \\usage: butter [--disassemble] (<file> | --stdin) [-- <program-args>...]
+    \\       butter --version
     \\
     \\  <file>            run the Butter source file at this path
     \\  --stdin           read the Butter source program from standard input
     \\  --disassemble     print compiled bytecode instead of running it
+    \\  --version         print the butter version and exit
     \\  -- <program-args> everything after '--' is passed to the running
     \\                    program as its own `args`, not parsed as CLI flags
     \\
@@ -42,6 +46,7 @@ pub fn main(init: std.process.Init) !void {
 
     var disassemble = false;
     var use_stdin = false;
+    var show_version = false;
     var file_path: ?[]const u8 = null;
     var program_args: []const []const u8 = &.{};
 
@@ -63,11 +68,20 @@ pub fn main(init: std.process.Init) !void {
             disassemble = true;
         } else if (std.mem.eql(u8, arg, "--stdin")) {
             use_stdin = true;
+        } else if (std.mem.eql(u8, arg, "--version")) {
+            show_version = true;
         } else if (file_path != null) {
             printUsageAndExit("error: unexpected extra argument '{s}'", .{arg});
         } else {
             file_path = arg;
         }
+    }
+
+    // Short-circuits before the file/--stdin checks below: `--version`
+    // is valid on its own, with no source to run.
+    if (show_version) {
+        std.debug.print("butter {s}\n", .{build_options.version});
+        return;
     }
 
     if (use_stdin and file_path != null) {
@@ -110,22 +124,30 @@ pub fn main(init: std.process.Init) !void {
     const entry_module = loader.loadEntry(source, entry_key, entry_dir) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
+            // Everything left in `LoadError` is a module-resolution
+            // problem (file not found, circular import, disallowed
+            // top-level code in an import) — never a syntax error; the
+            // lexer/parser recover from those instead of aborting the load
+            // (see `loader.diagnostics`, checked below). There's no one
+            // line in `path` to blame for a resolution problem, hence the
+            // "import error" wording rather than "compile error".
             const diag = loader.diagnostic.?;
-            // A lex/parse failure carries the line it happened on — that's
-            // a syntax problem IN this file (worded like any other compile
-            // error, entry file or import alike). A `line`-less diagnostic
-            // is a genuine module-resolution problem (file not found,
-            // circular import, disallowed top-level code in an import) —
-            // there's no one line in `path` to blame, so it keeps the
-            // "import error" wording instead.
-            if (diag.line) |line| {
-                std.debug.print("compile error in '{s}' at line {d}: {s}\n", .{ diag.path, line, diag.message });
-            } else {
-                std.debug.print("import error in '{s}': {s}\n", .{ diag.path, diag.message });
-            }
+            std.debug.print("import error in '{s}': {s}\n", .{ diag.path, diag.message });
             std.process.exit(1);
         },
     };
+
+    // The load itself succeeded (every module structurally loaded), but
+    // one or more of them may still have had lex/parse problems recovered
+    // from along the way — report every one of those before ever attempting
+    // to compile, same as an unrecovered failure: a program with a known
+    // syntax error still doesn't run, it just doesn't stop at the first one.
+    if (loader.diagnostics.items.len > 0) {
+        for (loader.diagnostics.items) |diag| {
+            std.debug.print("compile error in '{s}' at line {d}: {s}\n", .{ diag.path, diag.line.?, diag.message });
+        }
+        std.process.exit(1);
+    }
 
     const modules = try butter.module.toCompilerUnits(loader.allocator(), loader.order.items, entry_module);
 
@@ -188,6 +210,8 @@ pub fn main(init: std.process.Init) !void {
         // granted here for the same reason. An embedder that wants a
         // sandboxed program simply passes no `process` at all.
         .process = .{ .io = init.io, .dir = std.Io.Dir.cwd() },
+        // Network access for `listen`/`connect`, granted like `fs` above.
+        .net = init.io,
         // Clock/entropy access for `now()`/`random()` — an unconditional
         // grant, the same as `fs`/`process` above and for the same reason:
         // an embedder that wants a sandboxed program simply passes no

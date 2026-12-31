@@ -21,6 +21,16 @@ jobs:
         with:
           version: "0.16.0"
 
+      - name: Verify tag matches build.zig.zon version
+        run: |
+          set -euo pipefail
+          zon_version="$(sed -n 's/^\s*\.version = "\(.*\)",$/\1/p' build.zig.zon)"
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$zon_version" != "$tag_version" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} (version ${tag_version}) does not match build.zig.zon's version (${zon_version}); update build.zig.zon and re-tag"
+            exit 1
+          fi
+
       - run: zig build release
 
       - name: Package CLI + LSP binaries

@@ -25,7 +25,17 @@ pub const Parser = struct {
     tokens: []const Token,
     pos: usize = 0,
     arena: std.heap.ArenaAllocator,
+    /// Scratch space `fail()` (and the couple of direct-assignment sites)
+    /// sets — the detail behind whatever `Error` the most recently failing
+    /// call returned. A caller driving a sub-parse directly (`expression()`,
+    /// as several tests do) reads this the same way it always has; only
+    /// `parseProgram`/`block`'s own recovery loops copy it into
+    /// `diagnostics` before synchronizing and continuing.
     diagnostic: ?Diagnostic = null,
+    /// Every diagnostic recovered from during `parseProgram`, in source
+    /// order. Empty means a clean parse — `parseProgram` itself can no
+    /// longer fail on a syntax error, only `error.OutOfMemory`.
+    diagnostics: std.ArrayList(Diagnostic) = .empty,
 
     /// `tokens` must end with an `.eof` token (as produced by
     /// `lexer.Lexer.tokenizeAll`) and must outlive the parser.
@@ -92,6 +102,42 @@ pub const Parser = struct {
 
     fn skipNewlines(self: *Parser) void {
         while (self.check(.newline)) _ = self.advance();
+    }
+
+    /// Panic-mode recovery: escapes the statement `fail()` just aborted by
+    /// advancing until positioned at the start of the next line — right
+    /// after a consumed `.newline` — or EOF, whichever comes first.
+    ///
+    /// `stop_before_rbrace` additionally stops (without consuming) at a
+    /// `.rbrace` — pass `true` from `block`'s own loop, so its own closing
+    /// `}` is left for `block` to consume itself rather than having
+    /// recovery eat into the outer scope; that's safe there specifically
+    /// because `block`'s loop condition also checks `.rbrace` and won't
+    /// re-enter `declaration` at the same spot. `parseProgram`'s own loop
+    /// has no such check — nothing will ever consume a stray top-level `}`
+    /// otherwise — so it passes `false` and a `.rbrace` there is just
+    /// ordinary garbage to skip past like any other token.
+    ///
+    /// Unconditionally advances past the token `fail()` just choked on
+    /// BEFORE ever checking for a newline boundary — a bare `self.fail(...)`
+    /// (e.g. `atom()`'s "expected an expression") can trigger with the
+    /// failing token still unconsumed, and if that token happens to sit
+    /// right after a newline already (any top-level statement after the
+    /// first), checking the boundary first would return immediately with
+    /// ZERO progress — leaving `parseProgram`/`block`'s loop to retry the
+    /// exact same failing position forever. Advancing first makes every
+    /// call consume at least one token (unless already at EOF, or at a
+    /// `.rbrace` `block` itself will stop on), which combined with the
+    /// `stop_before_rbrace` rule above is what actually guarantees
+    /// `parseProgram`/`block` can't spin forever — not just "the stream is
+    /// finite".
+    fn synchronize(self: *Parser, stop_before_rbrace: bool) void {
+        if (self.isAtEnd() or (stop_before_rbrace and self.check(.rbrace))) return;
+        _ = self.advance();
+        while (!self.isAtEnd() and !(stop_before_rbrace and self.check(.rbrace))) {
+            if (self.previous().type == .newline) return;
+            _ = self.advance();
+        }
     }
 
     fn createExpr(self: *Parser, value: ast.Expr) Error!*ast.Expr {
@@ -306,11 +352,25 @@ pub const Parser = struct {
     // ---- <program> ---------------------------------------------------
 
     /// <program> ::= { NEWLINE } { <top-level-decl> { NEWLINE } }
-    pub fn parseProgram(self: *Parser) Error!ast.Program {
+    /// Parses the whole token stream into a program. Never fails on a
+    /// syntax error — each one is recorded in `self.diagnostics` (in source
+    /// order) and recovered from via `synchronize`, so the returned
+    /// `Program` simply omits whatever top-level declaration couldn't be
+    /// parsed. An empty `self.diagnostics` after this returns means the
+    /// whole program parsed cleanly.
+    pub fn parseProgram(self: *Parser) std.mem.Allocator.Error!ast.Program {
         var stmts: std.ArrayList(ast.Stmt) = .empty;
         self.skipNewlines();
         while (!self.isAtEnd()) {
-            try stmts.append(self.allocator(), try self.topLevelDeclaration());
+            if (self.topLevelDeclaration()) |stmt| {
+                try stmts.append(self.allocator(), stmt);
+            } else |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                error.UnexpectedToken => {
+                    try self.diagnostics.append(self.allocator(), self.diagnostic.?);
+                    self.synchronize(false);
+                },
+            }
             self.skipNewlines();
         }
         return stmts.toOwnedSlice(self.allocator());
@@ -730,7 +790,13 @@ pub const Parser = struct {
 
         var stmts: std.ArrayList(ast.Stmt) = .empty;
         while (!self.check(.rbrace) and !self.isAtEnd()) {
-            try stmts.append(self.allocator(), try self.declaration());
+            if (self.declaration()) |stmt| {
+                try stmts.append(self.allocator(), stmt);
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
+                try self.diagnostics.append(self.allocator(), self.diagnostic.?);
+                self.synchronize(true);
+            }
             self.skipNewlines();
         }
 
@@ -821,6 +887,8 @@ pub const Parser = struct {
         if (self.check(.kw_close)) return self.closeStatement();
         if (self.check(.kw_exit)) return self.exitStatement();
         if (self.check(.kw_throw)) return self.throwStatement();
+        if (self.check(.kw_break)) return self.breakStatement();
+        if (self.check(.kw_continue)) return self.continueStatement();
         return self.exprStatement();
     }
 
@@ -868,6 +936,30 @@ pub const Parser = struct {
         const value = try self.expression();
         try self.consumeEnd();
         return ast.Stmt{ .kind = .{ .throw_stmt = value }, .line = line };
+    }
+
+    /// <break-stmt> ::= 'break' <end>
+    ///
+    /// Whether this is actually inside a loop is not a parser concern —
+    /// same split `returnStatement` has with `SemanticError.
+    /// ReturnOutsideFunction`: compiler.zig raises
+    /// `SemanticError.BreakOutsideLoop` if it isn't.
+    fn breakStatement(self: *Parser) Error!ast.Stmt {
+        const line = self.peek().line;
+        _ = self.advance(); // 'break'
+        try self.consumeEnd();
+        return ast.Stmt{ .kind = .break_stmt, .line = line };
+    }
+
+    /// <continue-stmt> ::= 'continue' <end>
+    ///
+    /// See `breakStatement`'s doc comment — same "not a parser concern"
+    /// split, checked as `SemanticError.ContinueOutsideLoop` instead.
+    fn continueStatement(self: *Parser) Error!ast.Stmt {
+        const line = self.peek().line;
+        _ = self.advance(); // 'continue'
+        try self.consumeEnd();
+        return ast.Stmt{ .kind = .continue_stmt, .line = line };
     }
 
     /// <return-stmt> ::= 'return' <expression> <end>
@@ -1054,6 +1146,7 @@ pub const Parser = struct {
     ///         | <getenv-expr> | <hasenv-expr>
     ///         | <exists-expr> | <list-dir-expr> | <remove-expr> | <rename-expr>
     ///         | <exec-expr>
+    ///         | <listen-expr> | <accept-expr> | <connect-expr>
     ///         | <now-expr> | <random-expr>
     ///         | <ord-expr> | <chr-expr> | <join-expr>
     ///         | 'stdin' | 'stdout' | 'stderr' | 'args' | IDENTIFIER
@@ -1125,6 +1218,9 @@ pub const Parser = struct {
             .kw_rename => return self.renameExpr(),
             .kw_mkdir => return self.mkdirExpr(),
             .kw_exec => return self.execExpr(),
+            .kw_listen => return self.listenExpr(),
+            .kw_accept => return self.acceptExpr(),
+            .kw_connect => return self.connectExpr(),
             .kw_now => return self.nowExpr(),
             .kw_random => return self.randomExpr(),
             .kw_ord => return self.ordExpr(),
@@ -1438,14 +1534,19 @@ pub const Parser = struct {
     }
 
     /// <delete-expr> ::= 'delete' '(' <expression> ',' <expression> ')'
+    ///
+    /// Which of `delete(map, key)` / `delete(list, index)` this turns out to
+    /// be isn't known here — the container's type isn't resolved until
+    /// compile time (compiler.zig dispatches on it the same way it does for
+    /// `len`) — so both parse identically into one generic node.
     fn deleteExpr(self: *Parser) Error!*ast.Expr {
         _ = self.advance(); // 'delete'
         _ = try self.expect(.lparen, "expected '(' after 'delete'");
-        const map = try self.expression();
-        _ = try self.expect(.comma, "expected ',' after the map");
-        const key = try self.expression();
-        _ = try self.expect(.rparen, "expected ')' after the key");
-        return self.createExpr(.{ .map_delete = .{ .map = map, .key = key } });
+        const container = try self.expression();
+        _ = try self.expect(.comma, "expected ',' after the container");
+        const key_or_index = try self.expression();
+        _ = try self.expect(.rparen, "expected ')' after the key/index");
+        return self.createExpr(.{ .delete = .{ .container = container, .key_or_index = key_or_index } });
     }
 
     /// <json-expr> ::= 'json' '(' IDENTIFIER ',' <expression> ')'
@@ -1607,19 +1708,59 @@ pub const Parser = struct {
     }
 
     /// <exec-expr> ::= 'exec' '(' <expression> ',' <expression> ')'
+    ///                | 'exec' '(' <expression> ',' <expression> ',' <expression> ')'
     ///
     /// Like `getenv`/`exists`/`rename`, `exec` is a keyword in expression
     /// position ONLY — nothing dispatches on it before expression parsing
     /// begins — so a bare `exec("true", [])` is a legal (if pointless)
-    /// <expr-stmt> too.
+    /// <expr-stmt> too. The third `input` operand is optional, distinguished
+    /// purely by whether a `,` follows `args` before the closing `)` — the
+    /// same arity-driven-by-argument-count approach `randomExpr` uses for
+    /// `random()` vs `random(start, end)`.
     fn execExpr(self: *Parser) Error!*ast.Expr {
         _ = self.advance(); // 'exec'
         _ = try self.expect(.lparen, "expected '(' after 'exec'");
         const command = try self.expression();
         _ = try self.expect(.comma, "expected ',' after the command");
         const args = try self.expression();
+        const input: ?*ast.Expr = if (self.match(.comma)) try self.expression() else null;
         _ = try self.expect(.rparen, "expected ')' after the argument list");
-        return self.createExpr(.{ .exec = .{ .command = command, .args = args } });
+        return self.createExpr(.{ .exec = .{ .command = command, .args = args, .input = input } });
+    }
+
+    /// <listen-expr> ::= 'listen' '(' [ <expression> ',' ] <expression> ')'
+    fn listenExpr(self: *Parser) Error!*ast.Expr {
+        _ = self.advance(); // 'listen'
+        _ = try self.expect(.lparen, "expected '(' after 'listen'");
+        const first = try self.expression();
+        const second: ?*ast.Expr = if (self.match(.comma)) try self.expression() else null;
+        _ = try self.expect(.rparen, "expected ')' after the port");
+        return self.createExpr(.{ .listen = if (second) |port|
+            .{ .host = first, .port = port }
+        else
+            .{ .port = first } });
+    }
+
+    /// <accept-expr> ::= 'accept' '(' <expression> [ ',' <expression> ] ')'
+    fn acceptExpr(self: *Parser) Error!*ast.Expr {
+        _ = self.advance(); // 'accept'
+        _ = try self.expect(.lparen, "expected '(' after 'accept'");
+        const listener = try self.expression();
+        const timeout: ?*ast.Expr = if (self.match(.comma)) try self.expression() else null;
+        _ = try self.expect(.rparen, "expected ')' after accept's arguments");
+        return self.createExpr(.{ .accept = .{ .listener = listener, .timeout = timeout } });
+    }
+
+    /// <connect-expr> ::= 'connect' '(' <expression> ',' <expression> [ ',' <expression> ] ')'
+    fn connectExpr(self: *Parser) Error!*ast.Expr {
+        _ = self.advance(); // 'connect'
+        _ = try self.expect(.lparen, "expected '(' after 'connect'");
+        const host = try self.expression();
+        _ = try self.expect(.comma, "expected ',' after the host");
+        const port = try self.expression();
+        const timeout: ?*ast.Expr = if (self.match(.comma)) try self.expression() else null;
+        _ = try self.expect(.rparen, "expected ')' after connect's arguments");
+        return self.createExpr(.{ .connect = .{ .host = host, .port = port, .timeout = timeout } });
     }
 
     /// <now-expr> ::= 'now' '(' ')'
@@ -1832,10 +1973,11 @@ test "two statements may not share a line" {
     var parser = Parser.init(allocator, tokens);
     defer parser.deinit();
 
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
+    _ = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), parser.diagnostics.items.len);
 }
 
-test "unclosed block is a parse error" {
+test "an unclosed block is recorded as a diagnostic, not a hard parse failure" {
     const allocator = std.testing.allocator;
     var lex = lexer.Lexer.init("{ print 1\n");
     const tokens = try lex.tokenizeAll(allocator);
@@ -1844,9 +1986,78 @@ test "unclosed block is a parse error" {
     var parser = Parser.init(allocator, tokens);
     defer parser.deinit();
 
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
-    const diag = parser.diagnostic.?;
-    try std.testing.expectEqualStrings("expected '}' to close block", diag.message);
+    _ = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), parser.diagnostics.items.len);
+    try std.testing.expectEqualStrings("expected '}' to close block", parser.diagnostics.items[0].message);
+}
+
+test "a statement that fails without consuming any token still recovers (regression: no infinite loop)" {
+    // ')' as a whole top-level statement reaches `atom()`'s default case
+    // ("expected an expression") having consumed nothing at all — and it
+    // sits right after "print 1"'s own trailing newline, i.e. exactly the
+    // shape that once made `synchronize` return with zero progress and
+    // spin forever. `parseProgram` returning at all (rather than hanging)
+    // is the actual assertion here.
+    const allocator = std.testing.allocator;
+    var result = try parseProgramSource(allocator, "print 1\n)\nprint 2\n");
+    defer result.parser.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), result.parser.diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 2), result.program.len);
+}
+
+test "a stray '}' at top level still recovers (regression: no infinite loop)" {
+    // Nothing at the top level ever checks for '.rbrace' the way `block`'s
+    // own loop does, so `synchronize` stopping BEFORE an orphaned '}' (as
+    // it correctly does for `block`) would leave `parseProgram` retrying
+    // the exact same position against it forever. `parseProgram` returning
+    // at all is the actual assertion — this is exactly the shape
+    // `expectParseError("try print 1\ncatch e {}\n")` (an unbraced 'try'
+    // whose recovery runs face-first into 'catch e {}') hits in practice.
+    const allocator = std.testing.allocator;
+    var result = try parseProgramSource(allocator, "print 1\n}\nprint 2\n");
+    defer result.parser.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), result.parser.diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 2), result.program.len);
+}
+
+test "recovery collects every independent top-level syntax error in one pass" {
+    const allocator = std.testing.allocator;
+    var result = try parseProgramSource(allocator,
+        \\print 1
+        \\int := 5
+        \\print 2
+        \\export int x
+        \\print 3
+        \\
+    );
+    defer result.parser.deinit();
+
+    // Both bad declarations (missing variable name; 'export' on a non-
+    // func/struct/enum) are reported, and every good statement around them
+    // still parses — a broken line only costs itself, not the rest of the
+    // file.
+    try std.testing.expectEqual(@as(usize, 2), result.parser.diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 3), result.program.len);
+}
+
+test "a bad statement inside a block doesn't swallow the rest of that block" {
+    const allocator = std.testing.allocator;
+    var result = try parseProgramSource(allocator,
+        \\func f() -> int {
+        \\    print 1
+        \\    int := 5
+        \\    print 2
+        \\    return 0
+        \\}
+        \\
+    );
+    defer result.parser.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), result.parser.diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 1), result.program.len);
+    try std.testing.expectEqual(@as(usize, 3), result.program[0].kind.function_decl.body.len);
 }
 
 test "a full program with nested control flow" {
@@ -1972,8 +2183,10 @@ test "function declarations are only recognized at the top level" {
     defer parser.deinit();
 
     // `declaration` (used inside if/while/block bodies) never dispatches on
-    // 'func', so this is a parse error rather than a nested function decl.
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
+    // 'func' as a function DECLARATION, so this records a diagnostic rather
+    // than parsing a nested function decl.
+    _ = try parser.parseProgram();
+    try std.testing.expect(parser.diagnostics.items.len > 0);
 }
 
 test "parses a call expression with arguments" {
@@ -2064,7 +2277,8 @@ test "a slice is not a valid assignment target" {
 
     var parser = Parser.init(allocator, tokens);
     defer parser.deinit();
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
+    _ = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), parser.diagnostics.items.len);
 }
 
 // ---- Maps, lists, and JSON (GRAMMAR.bnf design notes 3m/3n) -------------
@@ -2099,7 +2313,8 @@ test "map/list never take an array-size suffix" {
     var parser = Parser.init(allocator, tokens);
     defer parser.deinit();
 
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
+    _ = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), parser.diagnostics.items.len);
 }
 
 test "parses an empty map literal" {
@@ -2117,6 +2332,7 @@ test "parses push/keys/has/delete/json/stringify as expressions" {
     try expectExprSexpr("keys(m)", "(keys m)");
     try expectExprSexpr("has(m, \"a\")", "(has m \"a\")");
     try expectExprSexpr("delete(m, \"a\")", "(delete m \"a\")");
+    try expectExprSexpr("delete(xs, 0)", "(delete xs 0)");
     try expectExprSexpr("json(buf, n)", "(json buf n)");
     try expectExprSexpr("stringify(m)", "(stringify m)");
 }
@@ -2145,7 +2361,8 @@ test "int(x) cannot stand alone as a top-level statement (design note 3r)" {
     var parser = Parser.init(allocator, tokens);
     defer parser.deinit();
 
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
+    _ = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), parser.diagnostics.items.len);
 }
 
 test "int(...)/float(...) work fine nested inside a statement" {
@@ -2253,6 +2470,11 @@ test "parses exec(...) as an expression" {
     try expectExprSexpr("exec(\"echo\", [\"hi\"])", "(exec \"echo\" (array \"hi\"))");
 }
 
+test "parses exec(command, args, input) with the optional third operand" {
+    try expectExprSexpr("exec(\"cat\", [], \"hello\")", "(exec \"cat\" (array) \"hello\")");
+    try expectExprSexpr("exec(cmd, argv, stdin_bytes)", "(exec cmd argv stdin_bytes)");
+}
+
 test "exec(x, y) CAN stand alone as a top-level statement, unlike int(x)" {
     // Same reasoning as getenv/exists/rename above: `exec` isn't a <type>
     // keyword, so nothing dispatches on it before expression parsing
@@ -2263,6 +2485,15 @@ test "exec(x, y) CAN stand alone as a top-level statement, unlike int(x)" {
 
     try std.testing.expectEqual(@as(usize, 1), result.program.len);
     try std.testing.expectEqualStrings("true", result.program[0].kind.expr_stmt.exec.command.literal.string);
+}
+
+test "parses listen/accept/connect with and without their optional operands" {
+    try expectExprSexpr("listen(80)", "(listen 80)");
+    try expectExprSexpr("listen(\"0.0.0.0\", 80)", "(listen \"0.0.0.0\" 80)");
+    try expectExprSexpr("accept(server)", "(accept server)");
+    try expectExprSexpr("accept(server, 5000)", "(accept server 5000)");
+    try expectExprSexpr("connect(host, 80)", "(connect host 80)");
+    try expectExprSexpr("connect(host, 80, 5000)", "(connect host 80 5000)");
 }
 
 test "parses now()/random()/random(a, b) as expressions" {
@@ -2291,7 +2522,8 @@ test "now() requires empty parens" {
     var parser = Parser.init(allocator, tokens);
     defer parser.deinit();
 
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
+    _ = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), parser.diagnostics.items.len);
 }
 
 test "random(a) with exactly one argument is a parse error" {
@@ -2303,7 +2535,8 @@ test "random(a) with exactly one argument is a parse error" {
     var parser = Parser.init(allocator, tokens);
     defer parser.deinit();
 
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
+    _ = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), parser.diagnostics.items.len);
 }
 
 test "'listDir' without '(' is a parse error, not a bare identifier" {
@@ -2315,7 +2548,8 @@ test "'listDir' without '(' is a parse error, not a bare identifier" {
     var parser = Parser.init(allocator, tokens);
     defer parser.deinit();
 
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
+    _ = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), parser.diagnostics.items.len);
 }
 
 test "parses 'null' as a literal" {
@@ -2470,6 +2704,35 @@ test "exit takes an arbitrary expression, not just a literal" {
     var writer = std.Io.Writer.fixed(&buf);
     try ast.printProgram(&writer, result.program);
     try std.testing.expectEqualStrings("(exit (+ code 1))\n", writer.buffered());
+}
+
+test "parses break and continue as statements" {
+    const allocator = std.testing.allocator;
+    var result = try parseProgramSource(allocator, "while true {\n  break\n  continue\n}\n");
+    defer result.parser.deinit();
+
+    var buf: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try ast.printProgram(&writer, result.program);
+    try std.testing.expectEqualStrings("(while true\n  (block\n    (break)\n    (continue)\n  ))\n", writer.buffered());
+}
+
+test "break/continue are legal arbitrarily nested under if/blocks/try inside a loop (parser doesn't check)" {
+    const allocator = std.testing.allocator;
+    var result = try parseProgramSource(allocator,
+        \\while true {
+        \\  if true {
+        \\    try {
+        \\      break
+        \\    } catch e {
+        \\      continue
+        \\    }
+        \\  }
+        \\}
+        \\
+    );
+    defer result.parser.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.program.len);
 }
 
 test "parses an import declaration" {
@@ -2635,7 +2898,8 @@ test "'export' before anything other than 'func' is a parse error" {
     var parser = Parser.init(allocator, tokens);
     defer parser.deinit();
 
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
+    _ = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), parser.diagnostics.items.len);
 }
 
 test "import is only recognized at the top level" {
@@ -2651,7 +2915,8 @@ test "import is only recognized at the top level" {
     var parser = Parser.init(allocator, tokens);
     defer parser.deinit();
 
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
+    _ = try parser.parseProgram();
+    try std.testing.expect(parser.diagnostics.items.len > 0);
 }
 
 // ---- try/catch (design note 3u) -------------------------------------
@@ -2680,7 +2945,8 @@ fn expectParseError(source: []const u8) !void {
     var parser = Parser.init(allocator, tokens);
     defer parser.deinit();
 
-    try std.testing.expectError(Error.UnexpectedToken, parser.parseProgram());
+    _ = try parser.parseProgram();
+    try std.testing.expect(parser.diagnostics.items.len > 0);
 }
 
 test "parses a try/catch statement" {

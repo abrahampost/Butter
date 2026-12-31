@@ -11,10 +11,10 @@ need the precise production rules; this doc is a terse example-driven
 index over them, verified against the actual implementation rather than
 just the prose design notes.
 
-There is no `break`/`continue`, no `switch`/`match`, no closures, no
-generics (beyond the one built-in array/reference mechanism), no
-inheritance/interfaces, and no operator overloading beyond what's listed
-below. If a feature isn't in this document, it doesn't exist in Butter.
+There is no `switch`/`match`, no closures, no generics (beyond the one
+built-in array/reference mechanism), no inheritance/interfaces, and no
+operator overloading beyond what's listed below. If a feature isn't in
+this document, it doesn't exist in Butter.
 
 ---
 
@@ -36,13 +36,13 @@ below. If a feature isn't in this document, it doesn't exist in Butter.
 - `.` and `..` are distinct tokens (`..` — range/slice — is checked first,
   so a single `.` never misparses as half of `..`).
 
-### 1.1 Keywords (56, all reserved — cannot be used as identifiers)
+### 1.1 Keywords (61, all reserved — cannot be used as identifiers)
 
 | Category | Keywords |
 |---|---|
 | Literals / types | `true` `false` `null` `int` `float` `bool` `string` `map` `list` |
 | Declarations | `func` `struct` `enum` `import` `export` `return` |
-| Control flow | `if` `else` `while` `for` `in` `or` `and` |
+| Control flow | `if` `else` `while` `for` `in` `or` `and` `break` `continue` |
 | Streams / files | `stdin` `stdout` `stderr` `open` `close` `read` `write` `append` |
 | Collections | `push` `keys` `has` `delete` `len` `join` |
 | JSON / parsing | `json` `stringify` `ord` `chr` |
@@ -50,6 +50,7 @@ below. If a feature isn't in this document, it doesn't exist in Butter.
 | Environment | `getenv` `hasenv` `args` |
 | Filesystem | `exists` `listDir` `remove` `rename` `mkdir` |
 | Process | `exec` |
+| Network | `listen` `accept` `connect` |
 | Time / random | `now` `random` |
 | Statement | `print` |
 
@@ -299,6 +300,18 @@ for i in 0..10 {          # ascending, step 1, 10 excluded (0..9)
 }
 
 if flag print "on"        # braces optional — body is any single statement/block
+
+int n := 0
+while true {
+    n := n + 1
+    if n % 2 == 0 {
+        continue           # skip even n — back to the condition re-check
+    }
+    if n > 7 {
+        break               # stop the loop entirely
+    }
+    print n                 # 1, 3, 5, 7
+}
 ```
 
 - `if`/`while`/`for` each take a bare statement/block as their body — a
@@ -309,9 +322,17 @@ if flag print "on"        # braces optional — body is any single statement/blo
   fresh loop-scoped `int` — reassigning it inside the body is legal but
   doesn't affect iteration count/bounds beyond the current pass.
   No C-style three-clause form, no descending range, no custom step.
-- **No `break`, no `continue`.** The only ways out of a loop body early
-  are `return` (from a function), `exit` (halts the whole program), or a
-  caught/uncaught error.
+- **`break`/`continue`.** `break` jumps immediately past the innermost
+  enclosing `while`/`for`; `continue` jumps immediately to its next
+  iteration (a `while`'s condition re-check, or a `for`'s increment step
+  then its condition re-check). Both are legal only inside a loop body —
+  anywhere else (top level, inside a function with no enclosing loop) is a
+  compile error. **No labeled form** — always targets the lexically
+  innermost loop, matching the range-only `for` above's minimalism; a
+  `break`/`continue` inside a nested loop can't reach an outer one. Legal
+  arbitrarily nested under `if`/blocks/`try` inside a loop body. Jumping
+  out of a `try` body (§13) abandons that `try`'s own handler along with
+  it, exactly as a `return` from inside one already does.
 - **No `switch`/`match`.**
 
 ---
@@ -476,11 +497,12 @@ print config["width"]          # bracket get -> 100
 config["depth"] := 3           # dynamic key, only possible after the map exists
 print doc["a"]["b"]              # chains
 
-push(nums, 4)                  # -> 4 (new length); no way to remove an element
+push(nums, 4)                  # -> 4 (new length)
 has(config, "height")            # -> true, no error even if missing
 delete(config, "height")          # -> true (existed) / false (didn't) — never errors
+delete(nums, 0)                     # -> 1 (the removed element); shifts the rest down
 keys(config)                        # -> fresh list of keys, insertion order
-len(nums)                            # -> 4
+len(nums)                            # -> 3
 
 map b := config          # aliases the SAME map — b["x"] := 1 is visible through config too
 ```
@@ -498,13 +520,20 @@ map b := config          # aliases the SAME map — b["x"] := 1 is visible throu
   must be an in-bounds `int`; map index any string-shaped value
   (insert-or-update on write, `RuntimeError.KeyNotFound` on a missing
   read).
-- `push(list, v)` → new length. **There is no way to remove a list
-  element** in this language version.
+- `push(list, v)` → new length.
 - `keys(m)` → a **fresh** list of a map's own keys, in insertion order —
   the only way to iterate a map (no dedicated foreach form; combine with
   `for i in 0..len(ks) { ks[i] ... }`).
-- `has(m, k)` / `delete(m, k)` — presence-check / remove, with **no
-  error** for a missing key (unlike a bracket read).
+- `has(m, k)` — presence-check, with **no error** for a missing key
+  (unlike a bracket read).
+- `delete(container, key_or_index)` dispatches on `container`'s runtime
+  type, the same way `len` does: `delete(m, k)` removes key `k` from map
+  `m` if present, evaluating to whether it was — **no error** for a
+  missing key, same as `has`. `delete(xs, i)` removes and evaluates to
+  the **element** at index `i` in list `xs`, shifting later elements
+  down to close the gap (order-preserving, O(n)) — `i` out of range
+  **is** `RuntimeError.IndexOutOfBounds`, unlike the map form's no-op.
+  Index-based only; there is no value-based removal.
 - `len(v)` on a non-bare-array-identifier expression: list → element
   count, map → entry count, string → byte length.
 - Map is **order-preserving** (insertion order), so `keys`/`print`/JSON
@@ -709,7 +738,9 @@ try {
 - `return` inside a `try` block returns from the enclosing function
   normally, abandoning the handler. `exit` inside a `try` block still
   halts the **entire program** immediately — not an error, nothing to
-  intercept.
+  intercept. `break`/`continue` (§6) inside a `try` body that's itself
+  inside a loop likewise abandon that `try`'s handler on their way out —
+  same "the block didn't error, it just left another way" treatment.
 - A file opened inside a `try` block that's abandoned mid-way **stays
   open** (the open-file table isn't rewound on unwind) — flushed/closed
   automatically only when the program halts. A handler wanting a
@@ -726,9 +757,9 @@ Always all present, so a handler can read any without a guard:
 | `error` | The `RuntimeError` tag name (e.g. `"KeyNotFound"`) — stable, safe to branch on |
 | `message` | Human-readable text (identical to what an uncaught error prints) — **not** a compatibility promise |
 | `operation` | e.g. `"open"`, `""` if none |
-| `path` | The file/path involved, `""` if none |
+| `path` | The file/path or `host:port` involved, `""` if none |
 
-### 13.2 Catchable errors (29)
+### 13.2 Catchable errors (34)
 
 `TypeMismatch`, `DivisionByZero`, `Overflow`, `IndexOutOfBounds`,
 `ByteOutOfRange`, `StreamReadFailed`, `StreamWriteFailed`,
@@ -739,7 +770,8 @@ Always all present, so a handler can read any without a guard:
 `ListDirFailed`, `RemoveFailed`, `RenameFailed`, `MkdirFailed`,
 `ProcessesUnavailable`, `ProcessSpawnFailed`,
 `ProcessTerminatedAbnormally`, `ClockUnavailable`, `InvalidRange`,
-`InvalidCharLength`.
+`InvalidCharLength`, `NetworkUnavailable`, `ListenFailed`,
+`AcceptFailed`, `ConnectFailed`, `SocketTimeout`.
 
 ### 13.3 Not catchable
 
@@ -821,6 +853,50 @@ close h
   (§14). A closed or invalid stream is `RuntimeError.StreamClosed`.
 - **Relative paths resolve against the process's current directory**,
   not any source file's own directory (unlike `import`, §3.1).
+
+### 15.1 TCP sockets
+
+```butter
+int server := listen(8080)          # 127.0.0.1 only
+int conn := accept(server, 5000)     # waits for a client
+
+int[256] buf
+int n := read(conn, buf)
+write(conn, "got ${n} bytes\n")
+close conn
+close server
+
+int out := connect("example.com", 80, 5000)
+```
+
+- `listen(port)` / `listen(host, port)` → a listener. `host` is an **IP
+  address**, never a name, and defaults to `"127.0.0.1"`, which only this
+  machine can reach. Use `"0.0.0.0"` to accept other machines.
+- `accept(listener)` / `accept(listener, timeout_ms)` → a connection.
+  Waits **without limit** for a client. Flushes `stdout`/`stderr` first,
+  so a server's output is visible while it waits.
+- `connect(host, port)` / `connect(host, port, timeout_ms)` → a
+  connection. `host` is an IP address or a name.
+- A connection is **readable and writable**; `read`/`write`/`close` work
+  as they do for a file (§14–15). `read` returns `0` once the peer closes.
+  A listener is neither readable nor writable, only `accept`ed and closed.
+- **Writes are buffered**, and sent when the buffer fills, before a `read`
+  on the same connection has to wait, and on `close`.
+- `timeout_ms` limits **each** read and write (and the connect itself), not
+  the connection's whole life. `0` or omitted means no limit. Exceeding it
+  is `SocketTimeout`.
+- After **any** failed read or write, every later one on that connection
+  fails too. Only `close` is still useful.
+- Failure: `ListenFailed`, `AcceptFailed`, `ConnectFailed`, with the
+  address in the `Error`'s `path` for the first and last. A port must be
+  `1..65535`. On Windows a refused connection takes about two seconds, and
+  its message says `Unexpected` rather than `ConnectionRefused`.
+- Listeners and connections share the table of 8 open files
+  (`TooManyOpenFiles`), and any still open are closed when the program
+  halts.
+- Own capability gate (`Host.net`). No gate → `NetworkUnavailable`.
+- One client at a time: Butter has no concurrency. No TLS, UDP or Unix
+  sockets.
 
 ---
 
@@ -995,29 +1071,40 @@ None of the five recurses into directory contents on your behalf.
 map result := exec("echo", ["hello", "world"])
 print result["stdout"]        # captured output, gathered only after the child exits
 print result["exit_code"]       # int
+
+map echoed := exec("cat", [], "piped in as stdin")
+print echoed["stdout"]        # "piped in as stdin"
 ```
 
-- `exec(command, args) -> map`: spawns `command` (string) with `args`
-  (a `list` of strings) as its own `argv[1..]`, **waits for exit**, and
-  returns a fresh map with exactly three keys, always all present:
-  `"stdout"`, `"stderr"` (captured output, as strings), `"exit_code"`
-  (an `int`).
+- `exec(command, args) -> map` / `exec(command, args, input) -> map`:
+  spawns `command` (string) with `args` (a `list` of strings) as its own
+  `argv[1..]`, writes `input` (a string; empty if omitted) to the
+  child's stdin then closes it, **waits for exit**, and returns a fresh
+  map with exactly three keys, always all present: `"stdout"`,
+  `"stderr"` (captured output, as strings), `"exit_code"` (an `int`).
 - Own capability gate (`Host.process`, separate from `Host.fs`) — a
   spawned process is unbounded by whatever directory-scoping the
   embedder gave `Host.fs`. No gate → `RuntimeError.ProcessesUnavailable`.
-- `command`/`args` checked at **runtime**: non-string `command`,
-  non-`list` `args`, or a non-string element within `args` →
-  `TypeMismatch`. Couldn't start at all → `ProcessSpawnFailed`. Exited
-  abnormally (signal, stopped, ...) → `ProcessTerminatedAbnormally`
-  (no sane `exit_code` to report).
+- `command`/`args`/`input` checked at **runtime**: non-string `command`,
+  non-`list` `args`, a non-string element within `args`, or a
+  non-string `input` → `TypeMismatch`. Couldn't start at all →
+  `ProcessSpawnFailed`. Exited abnormally (signal, stopped, ...) →
+  `ProcessTerminatedAbnormally` (no sane `exit_code` to report).
 - Child's **working directory** matches wherever a relative
   `open`/`exists` path resolves. Child's **environment** is the real OS
   process environment (**not** `Host.env`/sandboxed by `getenv`) — a
   program cannot use `getenv`'s sandbox to control what a spawned child
   itself sees.
-- **No way to pipe bytes into a spawned child** (its stdin is always
-  empty) and **no incremental/streaming output** — `stdout`/`stderr` are
-  the full captured output, gathered only after the child exits.
+- `input` is piped to the child, but the write and the read are still
+  **sequential, not concurrent** — `input` is written in full before
+  `stdout`/`stderr` are read at all, so a child that produces enough
+  output to fill its own OS pipe buffers before it's done reading
+  `input` can still deadlock. A child that exits (or never reads stdin)
+  before `input` is fully written just truncates it silently — a broken
+  pipe, not a catchable error, since `exec` only promises the bytes were
+  offered, not that the child read them all.
+- **No incremental/streaming output** — `stdout`/`stderr` are still the
+  full captured output, gathered only after the child exits.
 
 ---
 
@@ -1114,7 +1201,7 @@ strings, not Unicode-aware).
 
 | Group | Functions |
 |---|---|
-| Character class (1-byte `string` in) | `isSpace` `isDigit` `isUpper` `isLower` `isAlpha` `isAlphaNumeric` → `bool` |
+| Character class (`string` of any length in) | `isSpace` `isDigit` `isUpper` `isLower` `isAlpha` `isAlphaNumeric` → `bool` — true iff every byte matches (false on `""`) |
 | Search | `indexOf(s,sub) -> int` (-1 if absent; `sub==""` matches at 0) · `contains` · `startsWith` · `endsWith` → `bool` · `count(s,sub) -> int` (non-overlapping; `sub==""` is 0) |
 | Trim | `trimStart` `trimEnd` `trim` |
 | Split/join/replace | `split(s,sep) -> list` (keeps empty pieces; `sep==""` splits into 1-byte pieces) · `replace(s,target,replacement) -> string` (`target==""` returns `s` unchanged) · `repeat(s,n) -> string` |
@@ -1217,11 +1304,11 @@ the program does its own reading.
 | `TypeMismatch` | ✓ | An operand/argument's runtime type doesn't fit the operation |
 | `DivisionByZero` | ✓ | `/` or `%` by zero |
 | `Overflow` | ✓ | Int arithmetic overflow, or `int(float)` out of `i64` range |
-| `IndexOutOfBounds` | ✓ | Array/string index or slice bound out of range |
+| `IndexOutOfBounds` | ✓ | Array/list/string index or slice bound out of range |
 | `ByteOutOfRange` | ✓ | A `write(...)` buffer element, or `chr(...)`'s argument, isn't an int in `0..255` |
 | `StreamReadFailed` / `StreamWriteFailed` | ✓ | Underlying I/O error on `read`/`write` |
 | `FileOpenFailed` | ✓ | `open` couldn't open the path (missing, no permission, ...) |
-| `TooManyOpenFiles` | ✓ | More than 8 files open at once |
+| `TooManyOpenFiles` | ✓ | More than 8 files, listeners and connections open at once |
 | `FileCloseFailed` | ✓ | Flushing a file's buffered writes failed |
 | `StreamNotReadable` / `StreamNotWritable` | ✓ | `read`/`write` against a stream opened the wrong direction |
 | `StreamClosed` | ✓ | Using an already-`close`d (or never-valid) file stream |
@@ -1238,6 +1325,11 @@ the program does its own reading.
 | `ProcessesUnavailable` | ✓ | No process-spawn capability granted (`exec`) |
 | `ProcessSpawnFailed` | ✓ | `exec`'s command couldn't be started |
 | `ProcessTerminatedAbnormally` | ✓ | `exec`'s child didn't exit normally |
+| `NetworkUnavailable` | ✓ | No network capability granted (`listen`, `connect`) |
+| `ListenFailed` | ✓ | `listen`'s address or port is invalid, in use, or not permitted |
+| `AcceptFailed` | ✓ | `accept`'s operand isn't a listener, or no client could be accepted |
+| `ConnectFailed` | ✓ | `connect`'s host couldn't be found or reached, or refused |
+| `SocketTimeout` | ✓ | A connect, read or write took longer than the connection's timeout |
 | `ClockUnavailable` | ✓ | No clock capability granted (`now`, `random` without a seed) |
 | `InvalidRange` | ✓ | `random(start, end)` with `start >= end` |
 | `InvalidCharLength` | ✓ | `ord(s)` where `s` isn't exactly one byte |

@@ -9,11 +9,12 @@
 //! it, and catch regressions a single stage's own unit tests might miss.
 //!
 //! Cases are standard textbook programs/problems (FizzBuzz, factorial,
-//! Fibonacci, sorting, a sieve, gcd/lcm, binary search, Collatz, array
-//! stats, the quadratic formula via the bundled math stdlib, and word stats
-//! via the bundled string stdlib) chosen to exercise recursion, loops,
-//! fixed/generic arrays, bool arrays, and imports together, the way a real
-//! program would.
+//! Fibonacci, sorting, a sieve, gcd/lcm, binary search, Collatz, the first
+//! N primes via break/continue-optimized trial division, array stats, the
+//! quadratic formula via the bundled math stdlib, word stats via the
+//! bundled string stdlib, and index-based list deletion alongside map
+//! deletion) chosen to exercise recursion, loops, fixed/generic arrays,
+//! bool arrays, and imports together, the way a real program would.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -248,6 +249,40 @@ fn expectCaseOutputWithProcess(comptime name: []const u8, args: []const []const 
     try std.testing.expectEqualStrings(expected, out.written());
 }
 
+/// Runs tests/cases/<name>.butter with network access and one argument: a
+/// port that was free a moment ago.
+fn expectCaseOutputWithNet(comptime name: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const source = @embedFile("cases/" ++ name ++ ".butter");
+    const expected = @embedFile("cases/" ++ name ++ ".expected");
+    const io = std.testing.io;
+
+    const any_port: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var probe = try any_port.listen(io, .{});
+    var port_buf: [5]u8 = undefined;
+    const port = try std.fmt.bufPrint(&port_buf, "{d}", .{probe.socket.address.getPort()});
+    probe.deinit(io);
+
+    var loader = butter.module.Loader.init(allocator, io, std.Io.Dir.cwd());
+    defer loader.deinit();
+
+    const entry = try loader.loadEntry(source, "<test>", ".");
+    const modules = try butter.module.toCompilerUnits(loader.allocator(), loader.order.items, entry);
+
+    var compiler = butter.compiler.Compiler.init(allocator);
+    defer compiler.deinit();
+    var compiled = try compiler.compileModules(modules.entry_index, modules.units);
+    defer compiled.deinit(allocator);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    var vm = butter.vm.Vm.init(allocator);
+    try vm.run(&compiled, .{ .out = &out.writer, .args = &.{port}, .net = io });
+
+    try std.testing.expectEqualStrings(expected, out.written());
+}
+
 /// Runs `source` with `args` and returns both everything it printed and
 /// the process exit code it requested via `exit` (ISA.bnf's EXIT) — `null`
 /// for a program that falls off the end (an ordinary HALT) without ever
@@ -305,8 +340,16 @@ test "collatz: step counts for the first 20 positive integers" {
     try expectCaseOutput("collatz");
 }
 
+test "break_continue: the first 10 primes via trial division, break-optimized and continue-filtered" {
+    try expectCaseOutput("break_continue");
+}
+
 test "array_stats: sum, float average, min, and max of an array" {
     try expectCaseOutput("array_stats");
+}
+
+test "list_delete: delete(list, i) removes/returns an element and shifts the rest down, alongside delete's unchanged map form" {
+    try expectCaseOutput("list_delete");
 }
 
 test "quadratic_formula: roots via the bundled math stdlib's sqrt/pow" {
@@ -408,6 +451,29 @@ test "exec: spawns a real process and captures stdout/stderr/exit_code" {
         &.{ "/bin/sh", "-c", "printf %s hello; printf %s world 1>&2; exit 7" };
 
     try expectCaseOutputWithProcess("exec", args);
+}
+
+test "sockets: loopback connections, timeouts, and every socket error" {
+    try expectCaseOutputWithNet("sockets");
+}
+
+test "exec_stdin: pipes bytes into the child's stdin and they round-trip via stdout" {
+    // `cat` on POSIX and `[Console]::In.ReadToEnd()` on Windows both read
+    // all of stdin and write it straight back out, unmodified and with no
+    // extra trailing newline, chosen for the same reason the plain `exec`
+    // test above picks its own per-platform command — see this file's
+    // `exec` test and `expectCaseOutputWithProcess`'s own comment.
+    const args: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "[Console]::Out.Write([Console]::In.ReadToEnd())",
+        }
+    else
+        &.{ "/bin/sh", "-c", "cat" };
+
+    try expectCaseOutputWithProcess("exec_stdin", args);
 }
 
 // ---- exit_code: a grep-style tool built on `args` + `exit` ------------

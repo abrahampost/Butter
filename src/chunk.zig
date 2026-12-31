@@ -132,7 +132,7 @@ pub const OpCode = enum(u8) {
     // STORE_INDEX, the container they act on is an ordinary popped `Value`
     // (so that indexing can chain — `doc["a"]["b"]` — off any expression,
     // not just a bare local), not a compile-time-known slot. LIST_PUSH/
-    // MAP_HAS/MAP_DELETE/MAP_KEYS/LEN_VALUE likewise take their operand(s)
+    // MAP_HAS/DELETE_VALUE/MAP_KEYS/LEN_VALUE likewise take their operand(s)
     // as ordinary popped expression results.
     make_list,
     make_map,
@@ -143,7 +143,10 @@ pub const OpCode = enum(u8) {
     index_slice,
     list_push,
     map_has,
-    map_delete,
+    // What `delete(container, key_or_index)` compiles to; dispatches on the
+    // container's runtime type same as LEN_VALUE does — map or list, else
+    // TypeMismatch.
+    delete_value,
     map_keys,
     len_value,
 
@@ -167,7 +170,7 @@ pub const OpCode = enum(u8) {
     // String join (ISA.bnf section 22, GRAMMAR.bnf design note 3ac). No
     // operand: both the list and the separator are ordinary popped
     // `Value`s, not compile-time constants — same shape as MAP_HAS/
-    // MAP_DELETE's two-operand pop.
+    // DELETE_VALUE's two-operand pop.
     join,
 
     // String interpolation (ISA.bnf section 23, GRAMMAR.bnf design note
@@ -202,6 +205,13 @@ pub const OpCode = enum(u8) {
     // 3x). No operand: like PATH_RENAME, both the command and its argument
     // list are ordinary popped `Value`s, not compile-time constants.
     exec,
+
+    // TCP sockets (ISA.bnf section 24, GRAMMAR.bnf design note 3ah). No
+    // operand: every argument is a popped `Value`, with the compiler pushing
+    // a default for each one the source omits.
+    listen,
+    accept,
+    connect,
 
     // Time and randomness (ISA.bnf section 18, GRAMMAR.bnf design note 3y).
     // No operand for any of the three: like GET_ENV, the wall clock and the
@@ -762,7 +772,7 @@ test "disassemble renders the operand-less map/list/json instructions" {
     _ = try chunk.emit(allocator, .index_set);
     _ = try chunk.emit(allocator, .list_push);
     _ = try chunk.emit(allocator, .map_has);
-    _ = try chunk.emit(allocator, .map_delete);
+    _ = try chunk.emit(allocator, .delete_value);
     _ = try chunk.emit(allocator, .map_keys);
     _ = try chunk.emit(allocator, .len_value);
     _ = try chunk.emit(allocator, .json_parse);
@@ -773,7 +783,7 @@ test "disassemble renders the operand-less map/list/json instructions" {
 
     try std.testing.expectEqualStrings(
         "0000 index_get\n0001 index_set\n0002 list_push\n0003 map_has\n" ++
-            "0004 map_delete\n0005 map_keys\n0006 len_value\n0007 json_parse\n",
+            "0004 delete_value\n0005 map_keys\n0006 len_value\n0007 json_parse\n",
         writer.buffered(),
     );
 }

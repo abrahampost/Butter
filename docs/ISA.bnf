@@ -468,11 +468,26 @@
                                                first operand isn't a list.
    MAP_HAS                 ( map key -- bool ) whether key is present, with
                                                no error for a missing one.
-   MAP_DELETE               ( map key -- bool )
-                                               removes key if present
-                                               (freeing its owned key copy,
-                                               decreffing its value); pushes
-                                               whether it existed.
+   DELETE_VALUE             ( container key_or_index -- v )
+                                               what `delete(container,
+                                               key_or_index)` compiles to;
+                                               dispatches on container's
+                                               runtime type same as
+                                               LEN_VALUE below: map ->
+                                               removes key_or_index if
+                                               present (freeing its owned
+                                               key copy, decreffing its
+                                               value), pushes whether it
+                                               existed (bool); list ->
+                                               key_or_index must be INT,
+                                               IndexOutOfBounds if out of
+                                               range, removes and pushes
+                                               the element at that index (a
+                                               pure move — no incref/decref
+                                               — shifting later elements
+                                               down, `orderedRemove`, not a
+                                               swap-remove); else
+                                               TypeMismatch.
    MAP_KEYS                ( map -- list )     a fresh list of fresh
                                                string-value COPIES of map's
                                                own keys (never aliasing the
@@ -505,15 +520,20 @@
                                                reference — neither has a
                                                JSON representation.
 
-   EXEC                     ( command args -- map )
-                                               pops args (must be a list of
-                                               strings; TypeMismatch
-                                               otherwise), then command (must
-                                               be string-shaped; TypeMismatch
-                                               otherwise); spawns command with
-                                               args as its own argv[1..],
-                                               waits for it to exit, and
-                                               pushes a fresh map with
+   EXEC                     ( command args input -- map )
+                                               pops input (must be
+                                               string-shaped; TypeMismatch
+                                               otherwise), then args (must be
+                                               a list of strings;
+                                               TypeMismatch otherwise), then
+                                               command (must be
+                                               string-shaped; TypeMismatch
+                                               otherwise); spawns command
+                                               with args as its own
+                                               argv[1..], writes input to its
+                                               stdin then closes it, waits
+                                               for it to exit, and pushes a
+                                               fresh map with
                                                "stdout"/"stderr"/"exit_code".
                                                ProcessesUnavailable with no
                                                `Host.process`;
@@ -522,9 +542,20 @@
                                                ProcessTerminatedAbnormally if
                                                it didn't exit normally. Full
                                                detail in section 17. What
-                                               `exec(command, args)`
+                                               `exec(command, args)` (input
+                                               defaults to "") /
+                                               `exec(command, args, input)`
                                                (GRAMMAR.bnf design note 3x)
                                                compiles to.
+
+   LISTEN                   ( host port -- stream )
+   ACCEPT                   ( listener timeout -- stream )
+   CONNECT                  ( host port timeout -- stream )
+                                               TCP sockets; full detail in
+                                               section 24. The compiler
+                                               pushes "127.0.0.1" for an
+                                               omitted host and 0 (no limit)
+                                               for an omitted timeout.
 
    EXIT                     ( code -- )        pops code (must be INT;
                                                TypeMismatch otherwise;
@@ -647,9 +678,41 @@
      loop_start:
        <condition>
        JUMP_IF_FALSE_POP  exit_target
-       <body>
+       <body>                 (* compiled with a loop context pushed —
+                                  see break/continue below *)
        JUMP  loop_start
-     exit_target:
+     exit_target:              (* every pending break-jump is ALSO
+                                  patched here *)
+
+   break/continue (section 3ag): the compiler keeps a stack of "loop
+   contexts", one per lexically-enclosing while-stmt/for-loop, pushed right
+   before `<body>` compiles and popped right after — `break`/`continue`
+   always resolve against the top of that stack (innermost loop only; a
+   compile error, BreakOutsideLoop/ContinueOutsideLoop, if the stack is
+   empty). Each context tracks: (a) `continue`'s own jump target — for a
+   while-stmt this is just `loop_start` (already known, no backpatch
+   needed, since the condition re-check IS the next-iteration point); for
+   a for-loop it isn't known until AFTER `<body>` compiles (see section
+   7's own INC_LOCAL step), so a `continue` there instead records its jump
+   and waits, exactly like (b) an unbounded, backpatched list of `break`
+   JUMP offsets, patched to `exit_target` once it's known — the same
+   backpatched-jump idea if-stmt's `else_target`/`end_target` use above,
+   but for an unbounded list of sites instead of one fixed one. Each
+   `break`/`continue` site first emits: one POP per stack slot of every
+   local declared since loop entry (computed the same way an ordinary
+   end-of-block POP sequence is, but WITHOUT actually removing those
+   locals from the compiler's own bookkeeping, since the rest of the
+   block may still reference them if compilation continues past the
+   `break`/`continue`), then one POP_HANDLER per PUSH_HANDLER (section 14)
+   still active since loop entry — RET already drops a departing frame's
+   handlers for free, which is why `return`/`exit` need no equivalent
+   case, but `break`/`continue` doesn't drop a frame, so this is the
+   explicit stand-in — then its own JUMP.
+
+       [ POP ]*                (* one per local declared since loop entry *)
+       [ POP_HANDLER ]*        (* one per handler pushed since loop entry *)
+       JUMP  loop_start_or_pending   (* continue *)
+       JUMP  exit_target_pending     (* break *)
 
    try-stmt (body, error binding, handler — section 14):
 
@@ -869,6 +932,21 @@
    a legal IDENTIFIER lexeme — so it can never collide with a name the
    program actually writes.
 
+   BREAK/CONTINUE'S TARGETS HERE, UNLIKE A PLAIN while-stmt'S (section
+   3ag), ARE NOT KNOWN UNTIL AFTER `<body>` COMPILES. A while-stmt's
+   `continue` can jump straight to `loop_start`, since the condition
+   re-check IS the next-iteration point; here they do NOT coincide —
+   INC_LOCAL runs BETWEEN the body and `loop_start`, so a `continue` that
+   jumped to `loop_start` directly would skip it and loop on the same `v`
+   forever. A `continue` inside a for-loop body instead targets INC_LOCAL
+   itself, backpatched once its position is known, exactly like `break`
+   already has to be (its own target, `exit_target`, is equally unknown
+   until after `<body>`). `break`'s `exit_target` is deliberately the SAME
+   position the condition's own JUMP_IF_FALSE_POP patches to — a `break`
+   only pops locals declared INSIDE the body (section 3ag), never this
+   loop's own two hidden locals, so it falls through into exactly the
+   same wrapper-scope cleanup an ordinary condition-false exit does.
+
 
 (* --------------------------------------------------------------------------
    8. IMPORT/EXPORT (compile-time only — no new opcodes, no runtime concept
@@ -952,7 +1030,7 @@
    again to the real stream.
 
    EVERYTHING OUTSIDE THE VM IS INJECTED. `Vm.run` takes a
-   `Host { out, err, in, fs }`. `out` is required; `in`, `err`, and `fs` are
+   `Host { out, err, in, fs, ... }`. `out` is required; `in`, `err`, and `fs` are
    each optional, and an absent one behaves like the shell redirection or
    permission it stands in for: a missing `in` makes every READ report 0, a
    missing `err` drops written bytes after counting them, and a missing `fs`
@@ -963,9 +1041,9 @@
    10. FILES (OPEN, CLOSE — section 3; one new runtime table)
    -------------------------------------------------------------------------- *)
 
-   `open`/`close` add one piece of VM state: a fixed table of open files
-   (`Vm.files`, `max_open_files = 8` slots of `?OpenFile`), part of the `Vm`
-   struct itself. `Value.stream`'s `.file` payload is a `u32` INDEX into
+   `open`/`close` add one piece of VM state: a fixed table of open streams
+   (`Vm.streams`, `max_open_streams = 8` slots of `?OpenStream`), part of
+   the `Vm` struct itself and shared with sockets (section 24). `Value.stream`'s `.file` payload is a `u32` INDEX into
    this table, never a raw OS handle — copying a stream value copies only
    which slot it names. The real resource (an `std.Io.File`, a buffered
    reader OR writer — a file is opened in exactly one direction — and its
@@ -1015,15 +1093,15 @@
                                            way.
 
    READ/WRITE/WRITE_BYTES (section 9) work on a file stream unchanged,
-   dispatching through `Vm.readerFor`/`writerFor` (`Vm.fileEntry` looks up
+   dispatching through `Vm.readerFor`/`writerFor` (`Vm.streamEntry` looks up
    the table entry and returns whichever half of its `Handle` exists):
    reading a stream opened `write`/`append` (or writing to one opened
    `read`) is `RuntimeError.StreamNotReadable`/`StreamNotWritable`; a closed
    or invalid slot is `RuntimeError.StreamClosed`.
 
    EVERY OPEN FILE IS CLOSED ON THE WAY OUT OF `run`, whether it halted
-   normally or failed (`Vm.closeAllFiles`, run from an `errdefer` and
-   explicitly on the HALT path) — bounded by `max_open_files` while running,
+   normally or failed (`Vm.closeAllStreams`, run from an `errdefer` and
+   explicitly on the HALT path) — bounded by `max_open_streams` while running,
    since the table has no allocator to grow with.
 
    `Vm.diagnostic` carries detail a bare Zig error tag can't: the four
@@ -1087,7 +1165,7 @@
 
    `Local.collection` is a separate axis from `Local.array` (section 5): a
    map/list local is always exactly one heap-reference slot, addressed via
-   INDEX_GET/INDEX_SET/LIST_PUSH/MAP_HAS/MAP_DELETE/MAP_KEYS/LEN_VALUE, and
+   INDEX_GET/INDEX_SET/LIST_PUSH/MAP_HAS/DELETE_VALUE/MAP_KEYS/LEN_VALUE, and
    the VM re-checks the actual runtime tag before every one of those
    (`TypeMismatch` if it doesn't match what the compiler expected).
    `Local.is_string` is a third, independent axis for the same reason: a
@@ -1303,7 +1381,7 @@
    must stay in exact sync — the former hardcodes the field indices the
    latter's declaration order fixes.
 
-   CATCHABLE vs NOT. Twenty-nine RuntimeError variants are catchable:
+   CATCHABLE vs NOT. Thirty-four RuntimeError variants are catchable:
    TypeMismatch, DivisionByZero, Overflow, IndexOutOfBounds, ByteOutOfRange,
    StreamReadFailed, StreamWriteFailed, FileOpenFailed, TooManyOpenFiles,
    FileCloseFailed, StreamNotReadable, StreamNotWritable, StreamClosed,
@@ -1311,8 +1389,9 @@
    NumberParseFailed, InvalidExitCode, ListDirFailed, RemoveFailed,
    RenameFailed, MkdirFailed (section 16), ProcessesUnavailable,
    ProcessSpawnFailed, ProcessTerminatedAbnormally (section 17),
-   ClockUnavailable, InvalidRange (section 18), and InvalidCharLength
-   (section 21).
+   ClockUnavailable, InvalidRange (section 18), InvalidCharLength
+   (section 21), and NetworkUnavailable, ListenFailed, AcceptFailed,
+   ConnectFailed and SocketTimeout (section 24).
 
    Four are not: StackOverflow, StackUnderflow, CallStackOverflow, and
    HandlerStackOverflow. These are VM-integrity failures rather than program
@@ -1349,9 +1428,13 @@
    recorded frame count exceeds the post-return frame count. Doing this at
    run time rather than making the compiler emit a POP_HANDLER before each
    in-try `return` keeps it correct for every path out of a frame by
-   construction. Butter has no `break` or `continue`, so `return`, `exit`,
-   and falling off the end are the only ways to leave a try block other than
-   the error path itself, and the latter two need nothing.
+   construction. `exit` and falling off the end need nothing extra either —
+   the former halts the whole program, the latter is exactly what the
+   try-stmt's own POP_HANDLER (section 4) already covers. `break`/
+   `continue` (section 3ag) are different: neither drops a frame the way
+   RET does, so unlike every path above, the COMPILER emits their
+   POP_HANDLERs explicitly, at the break/continue site itself — see
+   section 4's own break/continue codegen note.
 
    A stale or spent handler is worth testing for deliberately, because it is
    NOT observable through the reported error alone: a failure that lands in a
@@ -1506,9 +1589,10 @@
                                                from EITHER attempt — pushes
                                                `false`, not an error: the
                                                same "absent is a no-op" split
-                                               MAP_DELETE (section 11) gives
-                                               a map key, extended to the
-                                               filesystem. Any OTHER failure
+                                               DELETE_VALUE's map case
+                                               (section 11) gives a map key,
+                                               extended to the filesystem.
+                                               Any OTHER failure
                                                (no permission, a NON-EMPTY
                                                directory, an I/O error) is
                                                `RuntimeError.RemoveFailed`
@@ -1657,7 +1741,11 @@
    riding along on `Host.fs` the way section 16's four opcodes deliberately
    do (their own "REUSES Host.fs" note, above, doesn't apply here).
 
-   `Vm.execProcess` (vm.zig) implements EXEC:
+   `Vm.execProcess` (vm.zig) implements EXEC. It USED TO delegate wholesale
+   to `std.process.run` (which hardcodes `stdin = .ignore`, no way to reach
+   it); it now spawns directly so it can also pipe `input` in, mirroring
+   `std.process.run`'s own internals (spawn, `Io.File.MultiReader` over
+   stdout+stderr, `wait`) for everything downstream of that:
 
      1. `host.process orelse` -> `RuntimeError.ProcessesUnavailable`, with a
         `Vm.diagnostic` (operation "exec", path = command, same shape every
@@ -1666,49 +1754,84 @@
         `Value.asStringBytes` — `RuntimeError.TypeMismatch` on the first one
         that isn't string-shaped, checked lazily as each is visited rather
         than in one up-front pass).
-     3. `std.process.run(self.allocator, process.io, .{ .argv = argv, .cwd =
-        .{ .dir = process.dir } })` — spawns the child with its OWN
-        `stdin = .ignore` (there is no way, in this pass, to pipe bytes INTO
-        a spawned child) and `stdout`/`stderr` both piped and fully
-        captured, unlimited, only once the child has actually exited (there
-        is no incremental/streaming form). A spawn failure (no such program,
-        no permission, ...) is `RuntimeError.ProcessSpawnFailed`, diagnosed
-        the same way.
-     4. The child's `std.process.Child.Term`: `.exited => |code|` becomes
-        `"exit_code"` directly (already a `u8`, so always in 0..255 — no
-        separate range check is needed the way EXIT's own operand needs
-        one, since this value came FROM a real process exit, not arbitrary
-        Butter source). Any other `Term` (`.signal`, `.stopped`, `.unknown`
-        — the child was killed, suspended, or terminated some other way
-        that isn't a normal exit) is `RuntimeError.ProcessTerminatedAbnormally`
-        instead: freeing the already-captured stdout/stderr buffers first
-        (`std.process.run` still allocates and returns them even for a
-        non-`.exited` term), since there is no sane `int` to report as
-        `"exit_code"` for a process that never "exited" in the ordinary
-        sense.
-     5. On success, builds a fresh `map` (section 11) with exactly three
-        keys, always all present: `"stdout"`/`"stderr"` — ADOPTING
-        `std.process.run`'s own returned buffers directly as each string
-        Object's owned bytes (`Vm.mapSetOwnedString`) rather than duplicating
-        them the way `Value.newString` does, since nothing else holds a
+     3. `std.process.spawn(process.io, .{ .argv = argv, .cwd = .{ .dir =
+        process.dir }, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe })`.
+        A spawn failure (no such program, no permission, ...) is
+        `RuntimeError.ProcessSpawnFailed`, diagnosed the same way.
+     4. Writes `input` to `child.stdin.?` (`File.writeStreamingAll`), then
+        closes it and nils the field (`child.stdin = null`) so the child
+        sees EOF — the same close-then-null pattern `std.Build.Step.Run`
+        uses for its own stdin-piping. A write failure (most commonly a
+        broken pipe: the child exited, or simply never reads stdin, before
+        `input` was fully written) is swallowed (`catch {}`) rather than
+        surfaced as a `RuntimeError` — `exec` only promises the bytes were
+        OFFERED to the child, not that it read them all. This step runs
+        BEFORE any output is read: still a synchronous, wait-for-exit call,
+        not streaming (a future pass, see below), so a child that fills its
+        stdout/stderr OS pipe buffers before it finishes reading `input`
+        can still deadlock, same as any naive parent-child pipe handling.
+     5. Reads `stdout`/`stderr` to completion via `Io.File.MultiReader`
+        (`multi_reader.fillRemaining(.none)` then `checkAnyError()`) exactly
+        the way `std.process.run` itself does internally — unlimited,
+        gathered only once the child has actually exited (there is still no
+        incremental/streaming form). Any error surfacing here is
+        `RuntimeError.ProcessSpawnFailed`, diagnosed the same way as an
+        outright spawn failure (this VM has no separate error variant for
+        "spawned fine but a later I/O step failed").
+     6. `child.wait(process.io)` for the `std.process.Child.Term`:
+        `.exited => |code|` becomes `"exit_code"` directly (already a `u8`,
+        so always in 0..255 — no separate range check is needed the way
+        EXIT's own operand needs one, since this value came FROM a real
+        process exit, not arbitrary Butter source). Any other `Term`
+        (`.signal`, `.stopped`, `.unknown` — the child was killed,
+        suspended, or terminated some other way that isn't a normal exit)
+        is `RuntimeError.ProcessTerminatedAbnormally` instead: freeing the
+        already-captured stdout/stderr buffers first (`multi_reader`'s
+        `toOwnedSlice` already ran by this point, same as
+        `std.process.run`'s own non-`.exited` handling), since there is no
+        sane `int` to report as `"exit_code"` for a process that never
+        "exited" in the ordinary sense.
+     7. On success, builds a fresh `map` (section 11) with exactly three
+        keys, always all present: `"stdout"`/`"stderr"` — ADOPTING the
+        `multi_reader`'s own owned buffers directly as each string Object's
+        owned bytes (`Vm.mapSetOwnedString`) rather than duplicating them
+        the way `Value.newString` does, since nothing else holds a
         reference to them — and `"exit_code"` (a plain scalar `int`, nothing
         to incref).
 
    THE CHILD'S ENVIRONMENT IS NOT `Host.env` (section 15). `Host.env` only
    governs what THIS Butter program's OWN `getenv`/`hasenv` calls see; EXEC
-   passes `environ_map = null` to `std.process.run`, meaning the spawned
+   passes `environ_map = null` to `std.process.spawn`, meaning the spawned
    child inherits this actual OS process's REAL environment whole, the same
    way any ordinary shelled-out command from any other language would. An
    embedder cannot use `Host.env` to sandbox what a child process itself
    observes — only `Host.process` (present or absent) controls whether one
    can be spawned at all.
 
-   REFCOUNTS. EXEC pops and decrefs both operands (`args` first, since it was
-   pushed last — `Vm.pop`'s usual convention, section 14's addendum); each
-   `args` element is only ever READ (`asStringBytes`), never consumed, since
-   the popped `args` list value (and everything it owns) is decreffed as a
-   whole once `execProcess` returns, success or failure. The pushed result
-   map is a fresh heap Object nobody else holds a reference to, exactly like
+   STDIN IS PIPED, NOT STREAMED. `input` is written to the child's stdin in
+   full and the pipe closed BEFORE any of `"stdout"`/`"stderr"` is read —
+   still one synchronous, wait-for-exit call, exactly like the two-argument
+   form always was, not the beginning of an interactive/streaming form. A
+   child that produces enough output to fill its stdout/stderr OS pipe
+   buffers before it finishes reading `input` can still deadlock (this
+   VM's write-then-read choreography doesn't run them concurrently); a
+   child that exits, or never reads stdin at all, before `input` is fully
+   written simply closes its read end early, turning the rest of the write
+   into a broken pipe that `execProcess` swallows rather than raising as a
+   `RuntimeError` (`exec` promises the bytes were OFFERED, not that the
+   child consumed them all). Genuine streaming — reading the child's own
+   stdout/stderr incrementally rather than only after it exits — remains
+   out of scope for this pass, same as it always was.
+
+   REFCOUNTS. EXEC pops and decrefs all three operands (`input` first, since
+   it was pushed last — `Vm.pop`'s usual convention, section 14's
+   addendum — then `args`, then `command`); each `args` element is only
+   ever READ (`asStringBytes`), never consumed, since the popped `args` list
+   value (and everything it owns) is decreffed as a whole once
+   `execProcess` returns, success or failure. `input`'s bytes are likewise
+   only ever READ (`asStringBytes`, then copied out to the child's stdin
+   pipe) before its own value is decreffed. The pushed result map is a
+   fresh heap Object nobody else holds a reference to, exactly like
    LIST_DIR's own result (section 16).
    ========================================================================== *)
 
@@ -2102,7 +2225,7 @@
                                                (GRAMMAR.bnf design note 3ac)
                                                compiles to.
 
-   No operand: like MAP_HAS/MAP_DELETE (section 11), both operands are
+   No operand: like MAP_HAS/DELETE_VALUE (section 11), both operands are
    ordinary popped `Value`s, not compile-time constants.
 
    ONE ALLOCATION, NOT N. This is JOIN's entire reason to exist over
@@ -2229,4 +2352,48 @@
    is known up front (here, at COMPILE time, from the source text itself,
    rather than JOIN's own runtime list length), so one exactly-sized
    allocation replaces what would otherwise be n-1 growing, re-copied ones.
+
+
+(* --------------------------------------------------------------------------
+   24. TCP SOCKETS (LISTEN, ACCEPT, CONNECT — three new opcodes, no new value
+       kind; GRAMMAR.bnf design note 3ah)
+   -------------------------------------------------------------------------- *)
+
+   A listener and a connection are two more kinds of entry in section 10's
+   open-stream table, named by the same `Value.stream` `.file` payload.
+   `net.zig` owns everything about the sockets themselves; the VM only
+   stores them and turns their Zig errors into `RuntimeError`s.
+
+   LISTEN       ( host port -- stream )   host must be string-shaped and port
+                                       an INT (TypeMismatch otherwise).
+                                         - `NetworkUnavailable` if `Host.net`
+                                           is null.
+                                         - `TooManyOpenFiles` if every table
+                                           slot is in use.
+                                         - `ListenFailed` otherwise.
+   ACCEPT       ( listener timeout -- stream )   timeout must be an INT.
+                                       Flushes `Host.out`/`Host.err`, then
+                                       waits without limit for a client.
+                                         - `AcceptFailed` if the stream isn't
+                                           a listener, the timeout is
+                                           negative, or the wait fails.
+                                         - `StreamClosed`/`TooManyOpenFiles`
+                                           as for any other stream.
+   CONNECT      ( host port timeout -- stream )   as LISTEN, but
+                                       `ConnectFailed`, or `SocketTimeout`
+                                       if the timeout runs out first.
+
+   READ, WRITE, WRITE_BYTES and CLOSE are unchanged. `Vm.readerFor` and
+   `writerFor` hand them a connection's own `std.Io.Reader`/`Writer`, whose
+   implementation in `net.zig` applies the timeout and sends buffered writes
+   before a read waits. A failure is `StreamReadFailed`/`StreamWriteFailed`
+   with the socket's own cause in `Vm.diagnostic`, or `SocketTimeout`.
+
+   HOW A TIMEOUT WORKS. `std.Io.net` streams have none, so the operation
+   races a timer and the loser is canceled (`net.withTimeout`). With no
+   timeout set there is no race and no extra cost.
+
+   A BUSY PORT IS DETECTED BY CONNECTING TO IT, because `std.Io.net` lets two
+   servers bind the same port and silently share its clients. On Windows
+   this makes a successful LISTEN take about 0.2 seconds.
    ========================================================================== *)

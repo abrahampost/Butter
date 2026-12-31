@@ -26,14 +26,15 @@ const tk = @import("tokens.zig");
 const builtins = @import("builtins.zig");
 
 const keywords = [_][]const u8{
-    "print", "if",     "else",    "while",  "or",     "and",    "true",
-    "false", "int",    "float",   "bool",   "string", "func",   "return",
-    "for",   "in",     "import",  "export", "len",    "read",   "write",
-    "stdin", "stdout", "stderr",  "open",   "close",  "append", "map",
-    "list",  "push",   "keys",    "has",    "delete", "json",   "stringify",
-    "null",  "args",   "getenv",  "hasenv", "exit",   "throw",  "try",
-    "catch", "exists", "listDir", "remove", "rename", "mkdir",  "exec",
-    "now",   "random", "struct",  "enum",   "ord",    "chr",    "join",
+    "print",  "if",     "else",    "while",  "or",     "and",    "true",
+    "false",  "int",    "float",   "bool",   "string", "func",   "return",
+    "for",    "in",     "import",  "export", "len",    "read",   "write",
+    "stdin",  "stdout", "stderr",  "open",   "close",  "append", "map",
+    "list",   "push",   "keys",    "has",    "delete", "json",   "stringify",
+    "null",   "args",   "getenv",  "hasenv", "exit",   "throw",  "try",
+    "catch",  "exists", "listDir", "remove", "rename", "mkdir",  "exec",
+    "now",    "random", "struct",  "enum",   "ord",    "chr",    "join",
+    "listen", "accept", "connect",
 };
 
 const stdlib_imports = [_][]const u8{ "math.std.butter", "collections.std.butter", "string.std.butter", "io.std.butter" };

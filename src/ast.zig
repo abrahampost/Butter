@@ -201,9 +201,13 @@ pub const Expr = union(enum) {
     /// `has(map, key)` — whether `key` is present, without the
     /// `RuntimeError.KeyNotFound` a bracket-read raises for a missing one.
     map_has: MapHas,
-    /// `delete(map, key)` — removes `key` if present, evaluating to whether
-    /// it was.
-    map_delete: MapDelete,
+    /// `delete(container, key_or_index)` — dispatches on the container's
+    /// runtime type the same way `LEN_VALUE` (ISA.bnf section 11) does for
+    /// `len`: `delete(map, key)` removes `key` if present, evaluating to
+    /// whether it was; `delete(list, i)` removes and evaluates to the
+    /// element at index `i`, `RuntimeError.IndexOutOfBounds` if out of
+    /// range — index-based only, no value-based removal.
+    delete: Delete,
     /// `keys(map)` — a fresh `list` of the map's own keys, in insertion
     /// order. How map/list iteration works (`for i in 0..len(ks) { ... }`
     /// instead of a dedicated foreach form (design note 3g).
@@ -249,8 +253,9 @@ pub const Expr = union(enum) {
     list_dir: *Expr,
     /// `remove(path)` — deletes the file or empty directory at `path`,
     /// evaluating to whether anything was removed (same "present and
-    /// removed" split as `map_delete`: removing something already gone is
-    /// a no-op success). Any other failure is `RuntimeError.RemoveFailed`.
+    /// removed" split as `delete`'s map case: removing something already
+    /// gone is a no-op success). Any other failure is
+    /// `RuntimeError.RemoveFailed`.
     path_remove: *Expr,
     /// `rename(from, to)` — moves/renames `from` to `to`, evaluating to
     /// whether `from` existed to be renamed (same "absent is a no-op, not an
@@ -263,12 +268,22 @@ pub const Expr = union(enum) {
     /// NOT recursive: a missing parent, or `path` existing as a
     /// non-directory, is `RuntimeError.MkdirFailed`, not silently handled.
     path_mkdir: *Expr,
-    /// `exec(command, args)` (design note 3x) — spawns `command` with
-    /// `args` (a `list` of strings) as argv[1..], waits for exit,
-    /// evaluates to a `map` with `"stdout"`/`"stderr"`/`"exit_code"`. Both
-    /// operands are arbitrary expressions, so a computed command/argument
-    /// list works.
+    /// `exec(command, args)` / `exec(command, args, input)` (design note
+    /// 3x) — spawns `command` with `args` (a `list` of strings) as
+    /// argv[1..], writes `input` (a `string`, empty if omitted) to its
+    /// stdin, waits for exit, evaluates to a `map` with
+    /// `"stdout"`/`"stderr"`/`"exit_code"`. All operands are arbitrary
+    /// expressions, so a computed command/argument list/input works.
     exec: Exec,
+    /// `listen(port)` / `listen(host, port)` (design note 3ah) — a stream
+    /// that `accept` takes clients from.
+    listen: Listen,
+    /// `accept(listener)` / `accept(listener, timeout_ms)` — waits for a
+    /// client and evaluates to a stream that is both readable and writable.
+    accept: Accept,
+    /// `connect(host, port)` / `connect(host, port, timeout_ms)` — the
+    /// client side of the same kind of stream.
+    connect: Connect,
     /// `now()` (design note 3y) — wall-clock time as a `float` of seconds
     /// since the Unix epoch, sub-second precision. Reads live `Host` state
     /// (NOW, ISA.bnf section 18); no operand, unlike `getenv`, since
@@ -413,9 +428,9 @@ pub const Expr = union(enum) {
         key: *Expr,
     };
 
-    pub const MapDelete = struct {
-        map: *Expr,
-        key: *Expr,
+    pub const Delete = struct {
+        container: *Expr,
+        key_or_index: *Expr,
     };
 
     pub const Join = struct {
@@ -472,13 +487,38 @@ pub const Expr = union(enum) {
         to: *Expr,
     };
 
-    /// `exec(command, args)`'s two operands — `command` a general expression
-    /// that must be string-shaped at runtime, `args` one that must be
-    /// list-shaped (of strings), same "checked at runtime, not here" stance
-    /// `open`'s path and `getenv`'s name take.
+    /// `exec(command, args)` / `exec(command, args, input)`'s operands —
+    /// `command` a general expression that must be string-shaped at
+    /// runtime, `args` one that must be list-shaped (of strings), same
+    /// "checked at runtime, not here" stance `open`'s path and `getenv`'s
+    /// name take. `input`, bytes written to the child's stdin before its
+    /// output is read, is optional — `null` when the source omits the
+    /// third argument, in which case `compiler.zig` compiles it as if `""`
+    /// had been written (empty stdin, matching the two-argument form's
+    /// pre-existing behavior exactly).
     pub const Exec = struct {
         command: *Expr,
         args: *Expr,
+        input: ?*Expr = null,
+    };
+
+    /// A null `host` means `"127.0.0.1"`.
+    pub const Listen = struct {
+        host: ?*Expr = null,
+        port: *Expr,
+    };
+
+    /// A null `timeout` means no limit.
+    pub const Accept = struct {
+        listener: *Expr,
+        timeout: ?*Expr = null,
+    };
+
+    /// A null `timeout` means no limit.
+    pub const Connect = struct {
+        host: *Expr,
+        port: *Expr,
+        timeout: ?*Expr = null,
     };
 
     /// `random(start, end)`'s two operands — both arbitrary expressions,
@@ -547,6 +587,19 @@ pub const StmtKind = union(enum) {
     /// does (even frames deep), abandons the rest and runs `handler`
     /// instead, with `error_var` bound to a `map` describing the failure.
     try_stmt: Try,
+    /// `break` (design note 3ag) — jumps immediately past the innermost
+    /// enclosing `while`/`for` body. Legal only inside a loop body,
+    /// enforced by compiler.zig (`SemanticError.BreakOutsideLoop`), the
+    /// same way `return_stmt` is only legal inside a function
+    /// (`ReturnOutsideFunction`). No labeled break — always targets the
+    /// lexically innermost loop.
+    break_stmt,
+    /// `continue` — jumps immediately to the innermost enclosing loop's
+    /// next iteration (re-checking a `while`'s condition, or a `for`'s
+    /// increment step). Legal only inside a loop body
+    /// (`SemanticError.ContinueOutsideLoop`), same restriction as
+    /// `break_stmt`.
+    continue_stmt,
 
     pub const VarDecl = struct {
         type: ValueType,
@@ -834,11 +887,11 @@ pub fn printExpr(writer: *std.Io.Writer, expr: *const Expr) std.Io.Writer.Error!
             try printExpr(writer, h.key);
             try writer.writeAll(")");
         },
-        .map_delete => |d| {
+        .delete => |d| {
             try writer.writeAll("(delete ");
-            try printExpr(writer, d.map);
+            try printExpr(writer, d.container);
             try writer.writeAll(" ");
-            try printExpr(writer, d.key);
+            try printExpr(writer, d.key_or_index);
             try writer.writeAll(")");
         },
         .map_keys => |m| {
@@ -925,6 +978,39 @@ pub fn printExpr(writer: *std.Io.Writer, expr: *const Expr) std.Io.Writer.Error!
             try printExpr(writer, x.command);
             try writer.writeAll(" ");
             try printExpr(writer, x.args);
+            if (x.input) |input| {
+                try writer.writeAll(" ");
+                try printExpr(writer, input);
+            }
+            try writer.writeAll(")");
+        },
+        .listen => |l| {
+            try writer.writeAll("(listen ");
+            if (l.host) |host| {
+                try printExpr(writer, host);
+                try writer.writeAll(" ");
+            }
+            try printExpr(writer, l.port);
+            try writer.writeAll(")");
+        },
+        .accept => |x| {
+            try writer.writeAll("(accept ");
+            try printExpr(writer, x.listener);
+            if (x.timeout) |timeout| {
+                try writer.writeAll(" ");
+                try printExpr(writer, timeout);
+            }
+            try writer.writeAll(")");
+        },
+        .connect => |x| {
+            try writer.writeAll("(connect ");
+            try printExpr(writer, x.host);
+            try writer.writeAll(" ");
+            try printExpr(writer, x.port);
+            if (x.timeout) |timeout| {
+                try writer.writeAll(" ");
+                try printExpr(writer, timeout);
+            }
             try writer.writeAll(")");
         },
         .time_now => try writer.writeAll("(now)"),
@@ -1141,6 +1227,8 @@ pub fn printStmt(writer: *std.Io.Writer, stmt: *const Stmt, depth: usize) std.Io
             }
             try writer.writeAll("))");
         },
+        .break_stmt => try writer.writeAll("(break)"),
+        .continue_stmt => try writer.writeAll("(continue)"),
     }
 }
 

@@ -5,6 +5,7 @@ const std = @import("std");
 const chunk_mod = @import("chunk.zig");
 const value_mod = @import("value.zig");
 const json_mod = @import("json.zig");
+const net_mod = @import("net.zig");
 const Chunk = chunk_mod.Chunk;
 const Value = value_mod.Value;
 const Object = value_mod.Object;
@@ -72,8 +73,8 @@ pub const RuntimeError = error{
     /// `remove(path)` found something at `path` but couldn't delete it (no
     /// permission, a non-empty directory, an I/O error). `path` simply not
     /// existing is NOT this — `remove` reports that by evaluating to
-    /// `false` instead (mirroring `map_delete`'s "absent is a no-op, not an
-    /// error" split).
+    /// `false` instead (mirroring `delete`'s map case's "absent is a no-op,
+    /// not an error" split).
     RemoveFailed,
     /// `rename(from, to)` found `from` but couldn't rename it (no
     /// permission, `to`'s parent doesn't exist, a cross-device move, an I/O
@@ -102,6 +103,18 @@ pub const RuntimeError = error{
     /// signal, stopped, or some other non-`exited` termination) — there is
     /// no sane `int` in 0..255 to report as `exit_code` in that case.
     ProcessTerminatedAbnormally,
+
+    // TCP sockets (ISA.bnf section 24, GRAMMAR.bnf design note 3ah).
+    /// The embedder gave the VM no network access (see `Host.net`).
+    NetworkUnavailable,
+    /// The address or port is invalid, already in use, or not permitted.
+    ListenFailed,
+    /// The operand isn't a listener, or no client could be accepted on it.
+    AcceptFailed,
+    /// The host couldn't be found or reached, or it refused the connection.
+    ConnectFailed,
+    /// A socket operation took longer than its connection's timeout.
+    SocketTimeout,
 
     // Maps, lists, and JSON (ISA.bnf sections 11 and 12).
     /// Reading a map key that isn't present. No diagnostic — the bare tag
@@ -166,18 +179,21 @@ const stack_max = 1024;
 const frames_max = 256;
 
 /// How many `try` blocks may be active at once (ISA.bnf section 14). Fixed,
-/// like `frames_max` and `max_open_files`, because the VM has no allocator
+/// like `frames_max` and `max_open_streams`, because the VM has no allocator
 /// at run time. It has to be a RUNTIME limit rather than a compile-time one
 /// even though `try` nesting is lexical: a function containing a `try` can
 /// be called from inside another one's guarded block, recursively, so the
 /// depth a program actually reaches isn't visible in any one chunk.
 const max_handlers = 64;
 
-/// How many files a program may have open at once, and how much buffering
-/// each gets. Both are fixed because the VM has no allocator at run time
+/// How many streams a program may have open at once, and how much buffering
+/// each file gets. Both are fixed because the VM has no allocator at run time
 /// (ISA.bnf section 2) — the whole table is part of the `Vm` struct.
-const max_open_files = 8;
+const max_open_streams = 8;
 const file_buffer_size = 512;
+
+/// Longest path or host an error reports; anything longer is cut off.
+const diagnostic_path_max = 1024;
 
 /// Everything outside the VM that a running program can reach (ISA.bnf
 /// sections 9 and 10). Every field is injected rather than reached for
@@ -231,6 +247,9 @@ pub const Host = struct {
     /// something every `Vm` has by default. `null` fails `exec` with
     /// `RuntimeError.ProcessesUnavailable`.
     process: ?Process = null,
+    /// Network access for `listen`/`connect`. Gated like `fs`: `null` fails
+    /// both with `RuntimeError.NetworkUnavailable`.
+    net: ?std.Io = null,
     /// Wall-clock and entropy access for `now()`/`random()` (ISA.bnf section
     /// 18, GRAMMAR.bnf design note 3y) — gated exactly like `fs`/`process`:
     /// `null` fails `now()` with `RuntimeError.ClockUnavailable`, and fails
@@ -291,34 +310,35 @@ pub const Host = struct {
 };
 
 /// Which file, doing what, and why it failed — the detail `RuntimeError`'s
-/// bare tag can't carry. Every field is a borrowed or static string (a path
-/// comes from a chunk's constant pool, a cause from `@errorName`), so this
-/// needs no allocation, consistent with the rest of the VM.
+/// bare tag can't carry. `operation` and `cause` are static strings and
+/// `path` points into `Vm.diagnostic_path`, so this needs no allocation.
 pub const Diagnostic = struct {
     operation: []const u8,
     path: []const u8,
     cause: []const u8,
 };
 
-/// One entry in the VM's open-file table. `handle` holds a reader or a
-/// writer but never both: a file is opened in exactly one direction, so the
-/// other would only ever be an unused (and misleading) way to reach the
-/// same file.
+/// One entry in the VM's open-stream table. A file's `handle` is a reader or
+/// a writer but never both: a file is opened in exactly one direction,
+/// so the other would only ever be an unused (and misleading) way to reach
+/// the same file. `io` is whichever one opened the stream, so closing it
+/// needs nothing from the `Host`.
 ///
-/// `buffer` is owned by this entry and borrowed by whichever handle is
-/// active, which is why `openFile` fills the table slot in first and only
+/// `buffer` is owned by this entry and borrowed by a file's handle (a
+/// connection has its own), which is why `openFile` fills the table slot in first and only
 /// then points the handle at `&slot.buffer` — the handle must reference the
 /// buffer's final address. That also means a `Vm` must not be moved while
 /// it has files open; nothing does, since `run` operates through `*Vm`.
-const OpenFile = struct {
-    file: std.Io.File,
-    mode: value_mod.OpenMode,
+const OpenStream = struct {
+    io: std.Io,
     handle: Handle,
     buffer: [file_buffer_size]u8 = undefined,
 
     const Handle = union(enum) {
         reading: std.Io.File.Reader,
         writing: std.Io.File.Writer,
+        listener: net_mod.Listener,
+        connection: net_mod.Connection,
     };
 };
 
@@ -401,14 +421,16 @@ pub const Vm = struct {
     stack: [stack_max]Value = undefined,
     sp: usize = 0,
     io_buffer: [stack_max]u8 = undefined,
-    /// The open-file table a `Value.stream`'s `file` payload indexes into.
+    /// The open-stream table a `Value.stream`'s `file` payload indexes into.
     /// A `null` slot is a free one; `close` sets a slot back to null, which
     /// is what turns "using a closed file" into `RuntimeError.StreamClosed`
     /// rather than a stale handle.
-    files: [max_open_files]?OpenFile = @splat(null),
+    streams: [max_open_streams]?OpenStream = @splat(null),
     /// Detail for the last file error raised, since a Zig error value can't
     /// carry a payload. Set only on the errors documented to have one.
     diagnostic: ?Diagnostic = null,
+    /// Backs `diagnostic.path`, so it outlives the operand it was copied from.
+    diagnostic_path: [diagnostic_path_max]u8 = undefined,
     /// The value a `throw <expr>` (design note 3u) was carrying when it
     /// reached the top with no enclosing `try` to catch it — set by the
     /// THROW opcode right before it returns `RuntimeError.UncaughtThrow`,
@@ -437,7 +459,7 @@ pub const Vm = struct {
     /// `init`/`run` — a program that never calls `random` never touches
     /// `Host.clock`/`rng_seed` at all, and re-seeding per call would make
     /// `rng_seed` produce the SAME value every time instead of a sequence.
-    /// `undefined` until `prng_seeded` is true, mirroring `OpenFile`'s own
+    /// `undefined` until `prng_seeded` is true, mirroring `OpenStream`'s own
     /// "the table slot is what's live, not this field" shape.
     prng: std.Random.DefaultPrng = undefined,
     prng_seeded: bool = false,
@@ -766,8 +788,10 @@ pub const Vm = struct {
         return RuntimeError.TypeMismatch;
     }
 
-    fn failFile(self: *Vm, comptime err: RuntimeError, operation: []const u8, path: []const u8, cause: []const u8) RuntimeError {
-        self.diagnostic = .{ .operation = operation, .path = path, .cause = cause };
+    fn failFile(self: *Vm, err: RuntimeError, operation: []const u8, path: []const u8, cause: []const u8) RuntimeError {
+        const kept = self.diagnostic_path[0..@min(path.len, diagnostic_path_max)];
+        @memcpy(kept, path[0..kept.len]);
+        self.diagnostic = .{ .operation = operation, .path = kept, .cause = cause };
         return err;
     }
 
@@ -797,6 +821,13 @@ pub const Vm = struct {
         return self.prng.random();
     }
 
+    fn freeSlot(self: *Vm, operation: []const u8, path: []const u8) RuntimeError!usize {
+        for (&self.streams, 0..) |*entry, i| {
+            if (entry.* == null) return i;
+        }
+        return self.failFile(RuntimeError.TooManyOpenFiles, operation, path, "the open-file table is full");
+    }
+
     /// Opens `path` and records it in the first free table slot, returning
     /// the stream value naming that slot. Slots are reused after `close`, so
     /// a long-running program is limited by how many files it has open at
@@ -804,9 +835,7 @@ pub const Vm = struct {
     fn openFile(self: *Vm, host: Host, path: []const u8, mode: value_mod.OpenMode) RuntimeError!Value {
         const fs = host.fs orelse return self.failFile(RuntimeError.FilesUnavailable, "open", path, "this program was run without filesystem access");
 
-        const slot = for (&self.files, 0..) |*entry, i| {
-            if (entry.* == null) break i;
-        } else return self.failFile(RuntimeError.TooManyOpenFiles, "open", path, "the open-file table is full");
+        const slot = try self.freeSlot("open", path);
 
         const file = switch (mode) {
             .read => fs.dir.openFile(fs.io, path, .{ .mode = .read_only, .allow_directory = false }),
@@ -826,9 +855,9 @@ pub const Vm = struct {
         } catch |err| return self.failFile(RuntimeError.FileOpenFailed, "open", path, @errorName(err));
 
         // The slot has to hold the entry before the handle is built, so the
-        // handle can borrow the buffer at its final address (see `OpenFile`).
-        self.files[slot] = .{ .file = file, .mode = mode, .handle = undefined };
-        const entry = &self.files[slot].?;
+        // handle can borrow the buffer at its final address (see `OpenStream`).
+        self.streams[slot] = .{ .io = fs.io, .handle = undefined };
+        const entry = &self.streams[slot].?;
         entry.handle = switch (mode) {
             .read => .{ .reading = .init(file, fs.io, &entry.buffer) },
             .write, .append => .{ .writing = .init(file, fs.io, &entry.buffer) },
@@ -838,11 +867,11 @@ pub const Vm = struct {
         // which is the only difference between the two writable modes.
         if (mode == .append) {
             const stat = file.stat(fs.io) catch |err| {
-                self.closeSlot(fs, slot) catch {};
+                self.closeSlot(slot) catch {};
                 return self.failFile(RuntimeError.FileOpenFailed, "open", path, @errorName(err));
             };
             entry.handle.writing.seekTo(stat.size) catch |err| {
-                self.closeSlot(fs, slot) catch {};
+                self.closeSlot(slot) catch {};
                 return self.failFile(RuntimeError.FileOpenFailed, "open", path, @errorName(err));
             };
         }
@@ -850,39 +879,106 @@ pub const Vm = struct {
         return .{ .stream = .{ .file = @intCast(slot) } };
     }
 
-    /// Flushes (if it was open for writing) and closes the file in `slot`,
+    /// Flushes (if it was open for writing) and closes the stream in `slot`,
     /// freeing the slot either way — a flush failure still closes the file
     /// and clears the slot, so a failed close can never leave the table
     /// holding a handle the program can't get rid of.
-    fn closeSlot(self: *Vm, fs: Host.Fs, slot: usize) RuntimeError!void {
-        const entry = &(self.files[slot] orelse return);
+    noinline fn closeSlot(self: *Vm, slot: usize) RuntimeError!void {
+        const entry = &(self.streams[slot] orelse return);
         var flush_error: ?[]const u8 = null;
         switch (entry.handle) {
-            .writing => |*w| w.interface.flush() catch |err| {
-                flush_error = @errorName(err);
+            .writing => |*w| {
+                w.interface.flush() catch |err| {
+                    flush_error = @errorName(err);
+                };
+                w.file.close(entry.io);
             },
-            .reading => {},
+            .reading => |*r| r.file.close(entry.io),
+            .listener => |*l| l.close(entry.io),
+            .connection => |*c| c.close() catch |err| {
+                self.streams[slot] = null;
+                return self.failSocket(RuntimeError.StreamWriteFailed, "close", err);
+            },
         }
-        entry.file.close(fs.io);
-        self.files[slot] = null;
+        self.streams[slot] = null;
 
         if (flush_error) |cause| {
             return self.failFile(RuntimeError.FileCloseFailed, "close", "", cause);
         }
     }
 
-    /// Closes every still-open file, propagating the first flush failure.
+    /// Closes every still-open stream, propagating the first flush failure.
     /// Called on the way out of `run` so buffered writes always reach disk
     /// even when the program didn't `close` its files itself.
-    fn closeAllFiles(self: *Vm, host: Host) RuntimeError!void {
-        const fs = host.fs orelse return;
+    fn closeAllStreams(self: *Vm) RuntimeError!void {
         var first_error: ?RuntimeError = null;
-        for (0..self.files.len) |slot| {
-            self.closeSlot(fs, slot) catch |err| {
+        for (0..self.streams.len) |slot| {
+            self.closeSlot(slot) catch |err| {
                 if (first_error == null) first_error = err;
             };
         }
         if (first_error) |err| return err;
+    }
+
+    fn failSocket(self: *Vm, err: RuntimeError, operation: []const u8, cause: anyerror) RuntimeError {
+        return self.failFile(if (cause == error.Timeout) RuntimeError.SocketTimeout else err, operation, "", @errorName(cause));
+    }
+
+    /// `err` with a socket's own cause attached, or unchanged for any other
+    /// stream.
+    noinline fn streamFailure(self: *Vm, stream: value_mod.Stream, operation: []const u8, err: RuntimeError) RuntimeError {
+        if (stream != .file) return err;
+        const entry = try self.streamEntry(stream.file);
+        if (entry.handle != .connection) return err;
+        return self.failSocket(err, operation, entry.handle.connection.err orelse return err);
+    }
+
+    // The socket functions are `noinline` to keep their large locals out of
+    // `step`'s stack frame, which every instruction pays for.
+    noinline fn openListener(self: *Vm, host: Host, address: []const u8, port: i64) RuntimeError!Value {
+        var where_buf: [diagnostic_path_max]u8 = undefined;
+        const where = std.fmt.bufPrint(&where_buf, "{s}:{d}", .{ address, port }) catch address;
+        const io = host.net orelse return self.failFile(RuntimeError.NetworkUnavailable, "listen", where, "this program was run without network access");
+        const slot = try self.freeSlot("listen", where);
+        const listener = net_mod.Listener.listen(io, address, port) catch |err| return self.failFile(RuntimeError.ListenFailed, "listen", where, @errorName(err));
+        self.streams[slot] = .{ .io = io, .handle = .{ .listener = listener } };
+        return .{ .stream = .{ .file = @intCast(slot) } };
+    }
+
+    noinline fn acceptConnection(self: *Vm, host: Host, stream: value_mod.Stream, timeout: i64) !Value {
+        const entry = if (stream == .file) try self.streamEntry(stream.file) else null;
+        if (entry == null or entry.?.handle != .listener) return self.failFile(RuntimeError.AcceptFailed, "accept", "", "this stream did not come from listen");
+        const timeout_ms = net_mod.parseTimeout(timeout) catch |err| return self.failFile(RuntimeError.AcceptFailed, "accept", "", @errorName(err));
+        const slot = try self.freeSlot("accept", "");
+
+        // The wait can be long, so show what the program has printed so far.
+        try host.out.flush();
+        if (host.err) |err| try err.flush();
+
+        const socket = entry.?.handle.listener.accept(entry.?.io) catch |err| return self.failFile(RuntimeError.AcceptFailed, "accept", "", @errorName(err));
+        return self.addConnection(slot, entry.?.io, socket, timeout_ms);
+    }
+
+    noinline fn openConnection(self: *Vm, host: Host, address: []const u8, port: i64, timeout: i64) RuntimeError!Value {
+        var where_buf: [diagnostic_path_max]u8 = undefined;
+        const where = std.fmt.bufPrint(&where_buf, "{s}:{d}", .{ address, port }) catch address;
+        const io = host.net orelse return self.failFile(RuntimeError.NetworkUnavailable, "connect", where, "this program was run without network access");
+        const timeout_ms = net_mod.parseTimeout(timeout) catch |err| return self.failFile(RuntimeError.ConnectFailed, "connect", where, @errorName(err));
+        const slot = try self.freeSlot("connect", where);
+        const socket = net_mod.connect(io, address, port, timeout_ms) catch |err| return self.failFile(
+            if (err == error.Timeout) RuntimeError.SocketTimeout else RuntimeError.ConnectFailed,
+            "connect",
+            where,
+            @errorName(err),
+        );
+        return self.addConnection(slot, io, socket, timeout_ms);
+    }
+
+    fn addConnection(self: *Vm, slot: usize, io: std.Io, socket: std.Io.net.Stream, timeout_ms: ?u32) Value {
+        // In the table first: a connection borrows its own buffers.
+        self.streams[slot] = .{ .io = io, .handle = .{ .connection = undefined } };
+        self.streams[slot].?.handle.connection.init(io, socket, timeout_ms);
+        return .{ .stream = .{ .file = @intCast(slot) } };
     }
 
     /// `exists(path)` (ISA.bnf section 16). Deliberately lenient: ANY reason
@@ -929,7 +1025,7 @@ pub const Vm = struct {
     /// `remove(path)` (ISA.bnf section 16) — deletes the file or empty
     /// directory at `path`. `path` simply not being there is reported by
     /// evaluating to `false`, not an error (the same "absent is a no-op"
-    /// split `map_delete` gives a map key); any other failure — no
+    /// split `delete`'s map case gives a map key); any other failure — no
     /// permission, a non-empty directory, an I/O error — is
     /// `RuntimeError.RemoveFailed`.
     fn removePath(self: *Vm, host: Host, path: []const u8) RuntimeError!bool {
@@ -994,20 +1090,33 @@ pub const Vm = struct {
         return true;
     }
 
-    /// `exec(command, args)` (ISA.bnf section 17) — spawns `command` with
-    /// `args` as its own argv[1..], waits for it to exit, and returns a
-    /// fresh `map` with three keys, always present: "stdout"/"stderr"
-    /// (captured output, adopted not copied — see `mapSetOwnedString`) and
-    /// "exit_code" (an `int` in 0..255).
+    /// `exec(command, args)` / `exec(command, args, input)` (ISA.bnf
+    /// section 17) — spawns `command` with `args` as its own argv[1..],
+    /// writes `input` to its stdin then closes it, waits for it to exit,
+    /// and returns a fresh `map` with three keys, always present:
+    /// "stdout"/"stderr" (captured output, adopted not copied — see
+    /// `mapSetOwnedString`) and "exit_code" (an `int` in 0..255).
     ///
     /// CURRENT DIRECTORY is `process.dir`, mirroring `openFile`'s `fs.dir`
     /// — pass the same `dir` to both `Host.fs` and `Host.process` if `exec`
     /// and `open`/`exists`/... should agree on "here". ENVIRONMENT is NOT
     /// `Host.env` (that only governs `getenv`/`hasenv` inside this Butter
     /// program) — the child inherits the real OS process's own environment
-    /// (`environ_map = null`). Standard input is always empty
-    /// (`.stdin = .ignore`) — no way to pipe bytes into a spawned child yet.
-    fn execProcess(self: *Vm, host: Host, command: []const u8, args: []const Value) (RuntimeError || std.mem.Allocator.Error)!Value {
+    /// (`environ_map = null`).
+    ///
+    /// Unlike `std.process.run` (which this used to delegate to wholesale),
+    /// this spawns with `.stdin = .pipe` and writes `input` BEFORE reading
+    /// any output — still a synchronous, wait-for-exit call, not streaming:
+    /// a child that produces substantial output before it finishes reading
+    /// stdin can still deadlock the same way any naive parent-child pipe
+    /// handling can (fixing that fully needs the streaming rewrite the
+    /// design note's own TODO entry defers to a future pass). A child that
+    /// exits — or simply never reads stdin — before `input` is fully
+    /// written closes its read end first, turning the rest of the write
+    /// into a broken pipe; `exec` only promises the bytes were OFFERED, not
+    /// that the child read them all, so that failure is swallowed rather
+    /// than surfaced as a `RuntimeError`.
+    fn execProcess(self: *Vm, host: Host, command: []const u8, args: []const Value, input: []const u8) (RuntimeError || std.mem.Allocator.Error)!Value {
         const process = host.process orelse return self.failFile(RuntimeError.ProcessesUnavailable, "exec", command, "this program was run without permission to spawn processes");
 
         var argv: std.ArrayList([]const u8) = .empty;
@@ -1018,16 +1127,37 @@ pub const Vm = struct {
             try argv.append(self.allocator, bytes);
         }
 
-        const result = std.process.run(self.allocator, process.io, .{
+        var child = std.process.spawn(process.io, .{
             .argv = argv.items,
             .cwd = .{ .dir = process.dir },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
         }) catch |err| return self.failFile(RuntimeError.ProcessSpawnFailed, "exec", command, @errorName(err));
+        defer child.kill(process.io);
 
-        const exit_code: i64 = switch (result.term) {
+        child.stdin.?.writeStreamingAll(process.io, input) catch {};
+        child.stdin.?.close(process.io);
+        child.stdin = null;
+
+        var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+        var multi_reader: std.Io.File.MultiReader = undefined;
+        multi_reader.init(self.allocator, process.io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer multi_reader.deinit();
+
+        multi_reader.fillRemaining(.none) catch |err| return self.failFile(RuntimeError.ProcessSpawnFailed, "exec", command, @errorName(err));
+        multi_reader.checkAnyError() catch |err| return self.failFile(RuntimeError.ProcessSpawnFailed, "exec", command, @errorName(err));
+
+        const term = child.wait(process.io) catch |err| return self.failFile(RuntimeError.ProcessSpawnFailed, "exec", command, @errorName(err));
+
+        const stdout_slice = try multi_reader.toOwnedSlice(0);
+        const stderr_slice = try multi_reader.toOwnedSlice(1);
+
+        const exit_code: i64 = switch (term) {
             .exited => |code| code,
             .signal, .stopped, .unknown => {
-                self.allocator.free(result.stdout);
-                self.allocator.free(result.stderr);
+                self.allocator.free(stdout_slice);
+                self.allocator.free(stderr_slice);
                 return self.failFile(RuntimeError.ProcessTerminatedAbnormally, "exec", command, "the process did not exit normally");
             },
         };
@@ -1036,8 +1166,8 @@ pub const Vm = struct {
         const value = Value{ .object = obj };
         errdefer value.decref(self.allocator);
 
-        try self.mapSetOwnedString(obj, "stdout", result.stdout);
-        try self.mapSetOwnedString(obj, "stderr", result.stderr);
+        try self.mapSetOwnedString(obj, "stdout", stdout_slice);
+        try self.mapSetOwnedString(obj, "stderr", stderr_slice);
         try obj.mapSet(self.allocator, "exit_code", .{ .int = exit_code });
 
         return value;
@@ -1054,10 +1184,11 @@ pub const Vm = struct {
                 .stdout, .stderr => RuntimeError.StreamNotReadable,
             },
             .file => |slot| {
-                const entry = try self.fileEntry(slot);
+                const entry = try self.streamEntry(slot);
                 return switch (entry.handle) {
                     .reading => |*r| &r.interface,
-                    .writing => RuntimeError.StreamNotReadable,
+                    .connection => |*c| &c.reader,
+                    .writing, .listener => RuntimeError.StreamNotReadable,
                 };
             },
         }
@@ -1074,18 +1205,19 @@ pub const Vm = struct {
                 .stdin => RuntimeError.StreamNotWritable,
             },
             .file => |slot| {
-                const entry = try self.fileEntry(slot);
+                const entry = try self.streamEntry(slot);
                 return switch (entry.handle) {
                     .writing => |*w| &w.interface,
-                    .reading => RuntimeError.StreamNotWritable,
+                    .connection => |*c| &c.writer,
+                    .reading, .listener => RuntimeError.StreamNotWritable,
                 };
             },
         }
     }
 
-    fn fileEntry(self: *Vm, slot: u32) RuntimeError!*OpenFile {
-        if (slot >= self.files.len) return RuntimeError.StreamClosed;
-        return &(self.files[slot] orelse return RuntimeError.StreamClosed);
+    fn streamEntry(self: *Vm, slot: u32) RuntimeError!*OpenStream {
+        if (slot >= self.streams.len) return RuntimeError.StreamClosed;
+        return &(self.streams[slot] orelse return RuntimeError.StreamClosed);
     }
 
     fn popStream(self: *Vm) RuntimeError!value_mod.Stream {
@@ -1197,7 +1329,7 @@ pub const Vm = struct {
     /// Decrefs every value still live on the stack, across every active
     /// frame at once (the physical stack is one flat array regardless of
     /// how many call frames are on it). Needed on the way out of `run` for
-    /// the same reason `closeAllFiles` is: top-level code (frame 0) never
+    /// the same reason `closeAllStreams` is: top-level code (frame 0) never
     /// runs a RET of its own, so without this its own locals — and any
     /// function frame still active when an error propagates — would never
     /// get decreffed at all (ISA.bnf section 11).
@@ -1218,7 +1350,7 @@ pub const Vm = struct {
     /// lost just because the program forgot to `close`.
     pub fn run(self: *Vm, program: *const chunk_mod.Program, host: Host) !void {
         errdefer {
-            self.closeAllFiles(host) catch {};
+            self.closeAllStreams() catch {};
             self.decrefStack();
         }
 
@@ -1276,6 +1408,11 @@ pub const Vm = struct {
             error.RemoveFailed,
             error.RenameFailed,
             error.MkdirFailed,
+            error.NetworkUnavailable,
+            error.ListenFailed,
+            error.AcceptFailed,
+            error.ConnectFailed,
+            error.SocketTimeout,
             error.ProcessesUnavailable,
             error.ProcessSpawnFailed,
             error.ProcessTerminatedAbnormally,
@@ -1797,14 +1934,28 @@ pub const Vm = struct {
                 ex.ip += 1;
                 continue :sw instr.op;
             },
-            .map_delete => {
+            // Dispatches on the container's runtime type, same as LEN_VALUE:
+            // map removes key_or_index if present, pushing whether it was;
+            // list removes and pushes the element at that index (ordered —
+            // later elements shift down), IndexOutOfBounds if out of range.
+            .delete_value => {
                 const key_val = try self.pop();
                 defer key_val.decref(self.allocator);
                 const container = try self.pop();
                 defer container.decref(self.allocator);
-                if (container != .object or container.object.payload != .map) return RuntimeError.TypeMismatch;
-                const key = key_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
-                try self.push(.{ .boolean = container.object.mapDelete(self.allocator, key) });
+                if (container != .object) return RuntimeError.TypeMismatch;
+                switch (container.object.payload) {
+                    .map => {
+                        const key = key_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
+                        try self.push(.{ .boolean = container.object.mapDelete(self.allocator, key) });
+                    },
+                    .list => |*list| {
+                        if (key_val != .int) return RuntimeError.TypeMismatch;
+                        if (key_val.int < 0 or key_val.int >= list.items.len) return RuntimeError.IndexOutOfBounds;
+                        try self.push(list.orderedRemove(@intCast(key_val.int)));
+                    },
+                    .string, .record => return RuntimeError.TypeMismatch,
+                }
                 instr = ex.chunk.code.items[ex.ip];
                 ex.ip += 1;
                 continue :sw instr.op;
@@ -2121,13 +2272,45 @@ pub const Vm = struct {
             // ---- Subprocess execution (ISA.bnf section 17) ----
 
             .exec => {
+                const input_val = try self.pop();
+                defer input_val.decref(self.allocator);
                 const args_val = try self.pop();
                 defer args_val.decref(self.allocator);
                 const command_val = try self.pop();
                 defer command_val.decref(self.allocator);
                 if (args_val != .object or args_val.object.payload != .list) return RuntimeError.TypeMismatch;
                 const command = command_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
-                try self.push(try self.execProcess(host, command, args_val.object.payload.list.items));
+                const input = input_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
+                try self.push(try self.execProcess(host, command, args_val.object.payload.list.items, input));
+            },
+
+            // ---- TCP sockets (ISA.bnf section 24) ----
+            .listen => {
+                const port_val = try self.pop();
+                defer port_val.decref(self.allocator);
+                const host_val = try self.pop();
+                defer host_val.decref(self.allocator);
+                const address = host_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
+                if (port_val != .int) return RuntimeError.TypeMismatch;
+                try self.push(try self.openListener(host, address, port_val.int));
+            },
+            .accept => {
+                const timeout_val = try self.pop();
+                defer timeout_val.decref(self.allocator);
+                const stream = try self.popStream();
+                if (timeout_val != .int) return RuntimeError.TypeMismatch;
+                try self.push(try self.acceptConnection(host, stream, timeout_val.int));
+            },
+            .connect => {
+                const timeout_val = try self.pop();
+                defer timeout_val.decref(self.allocator);
+                const port_val = try self.pop();
+                defer port_val.decref(self.allocator);
+                const host_val = try self.pop();
+                defer host_val.decref(self.allocator);
+                const address = host_val.asStringBytes() orelse return RuntimeError.TypeMismatch;
+                if (port_val != .int or timeout_val != .int) return RuntimeError.TypeMismatch;
+                try self.push(try self.openConnection(host, address, port_val.int, timeout_val.int));
             },
 
             // ---- Time and randomness (ISA.bnf section 18) ----
@@ -2449,7 +2632,7 @@ pub const Vm = struct {
                     try self.push(.{ .int = 0 });
                     return .running;
                 };
-                const n = try readInto(reader, self.io_buffer[0..ref.len]);
+                const n = readInto(reader, self.io_buffer[0..ref.len]) catch |err| return self.streamFailure(stream, "read", err);
                 self.scatterBytes(ref, n);
                 try self.push(.{ .int = @intCast(n) });
             },
@@ -2457,7 +2640,8 @@ pub const Vm = struct {
                 const v = try self.pop();
                 defer v.decref(self.allocator);
                 const stream = try self.popStream();
-                const n = try writeValue(v, try self.writerFor(host, stream));
+                const writer = try self.writerFor(host, stream);
+                const n = writeValue(v, writer) catch |err| return self.streamFailure(stream, "write", err);
                 try self.push(.{ .int = @intCast(n) });
             },
             .write_bytes => {
@@ -2477,7 +2661,7 @@ pub const Vm = struct {
 
                 try self.gatherBytes(ref, n);
                 if (try self.writerFor(host, stream)) |w| {
-                    w.writeAll(self.io_buffer[0..n]) catch return RuntimeError.StreamWriteFailed;
+                    w.writeAll(self.io_buffer[0..n]) catch return self.streamFailure(stream, "write", RuntimeError.StreamWriteFailed);
                 }
                 try self.push(.{ .int = @intCast(n) });
             },
@@ -2494,9 +2678,8 @@ pub const Vm = struct {
                 switch (stream) {
                     .standard => return RuntimeError.CannotCloseStandardStream,
                     .file => |slot| {
-                        _ = try self.fileEntry(slot); // StreamClosed if it isn't open
-                        const fs = host.fs orelse return RuntimeError.FilesUnavailable;
-                        try self.closeSlot(fs, slot);
+                        _ = try self.streamEntry(slot); // StreamClosed if it isn't open
+                        try self.closeSlot(slot);
                     },
                 }
             },
@@ -2507,7 +2690,7 @@ pub const Vm = struct {
             // requested code is stashed on `self.exit_code` first so
             // `run`'s caller can propagate it. Reachable from anywhere,
             // including mid-function or several call frames deep:
-            // `decrefStack`/`closeAllFiles` already handle that exact
+            // `decrefStack`/`closeAllStreams` already handle that exact
             // shape (see their own doc comments), since a RuntimeError
             // unwinding through an active frame needs the same cleanup.
             .exit => {
@@ -2520,7 +2703,7 @@ pub const Vm = struct {
                     return RuntimeError.TypeMismatch;
                 }
                 if (code_val.int < 0 or code_val.int > 255) return RuntimeError.InvalidExitCode;
-                try self.closeAllFiles(host);
+                try self.closeAllStreams();
                 self.decrefStack();
                 self.exit_code = @intCast(code_val.int);
                 return .halted;
@@ -2562,7 +2745,7 @@ pub const Vm = struct {
             // decrefStack is only called again, directly, on the
             // ordinary success path, where the errdefer never fires.
             .halt => {
-                try self.closeAllFiles(host);
+                try self.closeAllStreams();
                 self.decrefStack();
                 return .halted;
             },
@@ -3780,7 +3963,7 @@ test "a file slot beyond the table's size is the same clean error" {
     var chunk: Chunk = .{};
     defer chunk.deinit(allocator);
 
-    const bogus = try chunk.addConstant(allocator, .{ .stream = .{ .file = max_open_files + 1 } });
+    const bogus = try chunk.addConstant(allocator, .{ .stream = .{ .file = max_open_streams + 1 } });
     _ = try chunk.emitWithOperand(allocator, .push_const, bogus);
     _ = try chunk.emit(allocator, .close);
     _ = try chunk.emit(allocator, .halt);
@@ -3804,6 +3987,16 @@ fn emitExecArgs(chunk: *Chunk, allocator: std.mem.Allocator, arg_values: []const
     _ = try chunk.emitWithOperand(allocator, .make_list, @intCast(arg_values.len));
 }
 
+/// Pushes the third (`input`) operand EXEC always pops now, regardless of
+/// whether a given test cares about it — every raw-bytecode test below
+/// pushes exactly three values before `.exec`, `input` last since it's
+/// popped first (`Vm.pop`'s usual convention, ISA.bnf section 14's
+/// addendum).
+fn emitExecInput(chunk: *Chunk, allocator: std.mem.Allocator, input: []const u8) !void {
+    const idx = try chunk.addConstant(allocator, try Value.newString(allocator, input));
+    _ = try chunk.emitWithOperand(allocator, .push_const, idx);
+}
+
 test "exec without process access is ProcessesUnavailable" {
     const allocator = std.testing.allocator;
     var chunk: Chunk = .{};
@@ -3812,6 +4005,7 @@ test "exec without process access is ProcessesUnavailable" {
     const command = try chunk.addConstant(allocator, try Value.newString(allocator, "anything"));
     _ = try chunk.emitWithOperand(allocator, .push_const, command);
     try emitExecArgs(&chunk, allocator, &.{});
+    try emitExecInput(&chunk, allocator, "");
     _ = try chunk.emit(allocator, .exec);
     _ = try chunk.emit(allocator, .halt);
 
@@ -3826,6 +4020,7 @@ test "exec with a non-string command is a type mismatch" {
     const not_a_command = try chunk.addConstant(allocator, .{ .int = 7 });
     _ = try chunk.emitWithOperand(allocator, .push_const, not_a_command);
     try emitExecArgs(&chunk, allocator, &.{});
+    try emitExecInput(&chunk, allocator, "");
     _ = try chunk.emit(allocator, .exec);
     _ = try chunk.emit(allocator, .halt);
 
@@ -3841,17 +4036,35 @@ test "exec with a non-list args operand is a type mismatch" {
     _ = try chunk.emitWithOperand(allocator, .push_const, command);
     const not_a_list = try chunk.addConstant(allocator, .{ .int = 7 });
     _ = try chunk.emitWithOperand(allocator, .push_const, not_a_list);
+    try emitExecInput(&chunk, allocator, "");
     _ = try chunk.emit(allocator, .exec);
     _ = try chunk.emit(allocator, .halt);
 
     try expectRuntimeError(&chunk, RuntimeError.TypeMismatch);
 }
 
-test "exec checks the args operand's shape before the process capability gate" {
+test "exec with a non-string input operand is a type mismatch" {
+    const allocator = std.testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(allocator);
+
+    const command = try chunk.addConstant(allocator, try Value.newString(allocator, "anything"));
+    _ = try chunk.emitWithOperand(allocator, .push_const, command);
+    try emitExecArgs(&chunk, allocator, &.{});
+    const not_a_string = try chunk.addConstant(allocator, .{ .int = 7 });
+    _ = try chunk.emitWithOperand(allocator, .push_const, not_a_string);
+    _ = try chunk.emit(allocator, .exec);
+    _ = try chunk.emit(allocator, .halt);
+
+    try expectRuntimeError(&chunk, RuntimeError.TypeMismatch);
+}
+
+test "exec checks every operand's shape before the process capability gate" {
     // Mirrors `path_exists`/`list_dir`/`path_remove`'s own ordering: an
     // operand-shape TypeMismatch fires even with no `Host.process` granted,
-    // since the EXEC handler checks both operands' shapes itself before
-    // ever calling into `execProcess` (where the capability gate lives).
+    // since the EXEC handler checks all three operands' shapes itself
+    // before ever calling into `execProcess` (where the capability gate
+    // lives) — args first, then command, then input (ISA.bnf section 17).
     const allocator = std.testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(allocator);
@@ -3860,6 +4073,8 @@ test "exec checks the args operand's shape before the process capability gate" {
     _ = try chunk.emitWithOperand(allocator, .push_const, not_a_command);
     const not_a_list = try chunk.addConstant(allocator, .{ .int = 7 });
     _ = try chunk.emitWithOperand(allocator, .push_const, not_a_list);
+    const not_a_string = try chunk.addConstant(allocator, .{ .int = 7 });
+    _ = try chunk.emitWithOperand(allocator, .push_const, not_a_string);
     _ = try chunk.emit(allocator, .exec);
     _ = try chunk.emit(allocator, .halt);
 
@@ -4418,7 +4633,7 @@ test "map_has reports presence without erroring on a missing key" {
     try std.testing.expectEqualStrings("true\nfalse\n", buf[0..len]);
 }
 
-test "map_delete removes an entry once, then reports it's already gone" {
+test "delete_value on a map removes an entry once, then reports it's already gone" {
     const allocator = std.testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(allocator);
@@ -4431,18 +4646,89 @@ test "map_delete removes an entry once, then reports it's already gone" {
 
     _ = try chunk.emitWithOperand(allocator, .load_local, 0);
     _ = try chunk.emitWithOperand(allocator, .push_const, name);
-    _ = try chunk.emit(allocator, .map_delete);
+    _ = try chunk.emit(allocator, .delete_value);
     _ = try chunk.emit(allocator, .print); // true
 
     _ = try chunk.emitWithOperand(allocator, .load_local, 0);
     _ = try chunk.emitWithOperand(allocator, .push_const, name);
-    _ = try chunk.emit(allocator, .map_delete);
+    _ = try chunk.emit(allocator, .delete_value);
     _ = try chunk.emit(allocator, .print); // false
     _ = try chunk.emit(allocator, .halt);
 
     var buf: [64]u8 = undefined;
     const len = try runSource(&chunk, &buf);
     try std.testing.expectEqualStrings("true\nfalse\n", buf[0..len]);
+}
+
+test "delete_value on a list removes and returns the element at an index, shifting the rest down" {
+    const allocator = std.testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(allocator);
+
+    const ten = try chunk.addConstant(allocator, .{ .int = 10 });
+    const twenty = try chunk.addConstant(allocator, .{ .int = 20 });
+    const thirty = try chunk.addConstant(allocator, .{ .int = 30 });
+    _ = try chunk.emitWithOperand(allocator, .push_const, ten);
+    _ = try chunk.emitWithOperand(allocator, .push_const, twenty);
+    _ = try chunk.emitWithOperand(allocator, .push_const, thirty);
+    _ = try chunk.emitWithOperand(allocator, .make_list, 3); // slot 0 = [10, 20, 30]
+
+    const one_idx = try chunk.addConstant(allocator, .{ .int = 1 });
+    _ = try chunk.emitWithOperand(allocator, .load_local, 0);
+    _ = try chunk.emitWithOperand(allocator, .push_const, one_idx);
+    _ = try chunk.emit(allocator, .delete_value);
+    _ = try chunk.emit(allocator, .print); // 20 (the removed element)
+
+    const zero_idx = try chunk.addConstant(allocator, .{ .int = 0 });
+    _ = try chunk.emitWithOperand(allocator, .load_local, 0);
+    _ = try chunk.emitWithOperand(allocator, .push_const, zero_idx);
+    _ = try chunk.emit(allocator, .index_get);
+    _ = try chunk.emit(allocator, .print); // 10 (unchanged)
+
+    _ = try chunk.emitWithOperand(allocator, .load_local, 0);
+    _ = try chunk.emitWithOperand(allocator, .push_const, one_idx);
+    _ = try chunk.emit(allocator, .index_get);
+    _ = try chunk.emit(allocator, .print); // 30 (shifted down from index 2)
+
+    _ = try chunk.emitWithOperand(allocator, .load_local, 0);
+    _ = try chunk.emit(allocator, .len_value);
+    _ = try chunk.emit(allocator, .print); // 2
+    _ = try chunk.emit(allocator, .halt);
+
+    var buf: [64]u8 = undefined;
+    const len = try runSource(&chunk, &buf);
+    try std.testing.expectEqualStrings("20\n10\n30\n2\n", buf[0..len]);
+}
+
+test "delete_value on a list out of bounds is IndexOutOfBounds" {
+    const allocator = std.testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(allocator);
+
+    _ = try chunk.emitWithOperand(allocator, .make_list, 0); // slot 0 = []
+
+    const zero_idx = try chunk.addConstant(allocator, .{ .int = 0 });
+    _ = try chunk.emitWithOperand(allocator, .load_local, 0);
+    _ = try chunk.emitWithOperand(allocator, .push_const, zero_idx);
+    _ = try chunk.emit(allocator, .delete_value);
+    _ = try chunk.emit(allocator, .halt);
+
+    try expectRuntimeError(&chunk, RuntimeError.IndexOutOfBounds);
+}
+
+test "delete_value on a non-map/list is TypeMismatch" {
+    const allocator = std.testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(allocator);
+
+    const one = try chunk.addConstant(allocator, .{ .int = 1 });
+    _ = try chunk.emitWithOperand(allocator, .push_const, one);
+    const zero_idx = try chunk.addConstant(allocator, .{ .int = 0 });
+    _ = try chunk.emitWithOperand(allocator, .push_const, zero_idx);
+    _ = try chunk.emit(allocator, .delete_value);
+    _ = try chunk.emit(allocator, .halt);
+
+    try expectRuntimeError(&chunk, RuntimeError.TypeMismatch);
 }
 
 test "map_keys preserves insertion order" {
@@ -6125,6 +6411,11 @@ test "every RuntimeError variant has the catchability ISA.bnf section 14 documen
         RuntimeError.RemoveFailed,
         RuntimeError.RenameFailed,
         RuntimeError.MkdirFailed,
+        RuntimeError.NetworkUnavailable,
+        RuntimeError.ListenFailed,
+        RuntimeError.AcceptFailed,
+        RuntimeError.ConnectFailed,
+        RuntimeError.SocketTimeout,
         RuntimeError.ProcessesUnavailable,
         RuntimeError.ProcessSpawnFailed,
         RuntimeError.ProcessTerminatedAbnormally,

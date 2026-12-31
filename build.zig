@@ -1,5 +1,13 @@
 const std = @import("std");
 
+// build.zig.zon's `.version` is the single source of truth for the CLI's
+// `--version` output — imported here (rather than duplicated as a string
+// literal) so a release's tag, its build.zig.zon version, and its binaries'
+// self-reported version can't drift apart. See the "Verify tag matches
+// build.zig.zon version" step in .github/workflows/release.yml, which
+// checks the other half of that: that the git tag matches this file.
+const build_zig_zon = @import("build.zig.zon");
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -10,6 +18,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const version_options = b.addOptions();
+    version_options.addOption([]const u8, "version", build_zig_zon.version);
+    const version_module = version_options.createModule();
+
     const exe = b.addExecutable(.{
         .name = "butter",
         .root_module = b.createModule(.{
@@ -18,6 +30,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "butter", .module = mod },
+                .{ .name = "build_options", .module = version_module },
             },
         }),
     });
@@ -203,6 +216,7 @@ pub fn build(b: *std.Build) void {
                 .strip = true,
                 .imports = &.{
                     .{ .name = "butter", .module = release_mod },
+                    .{ .name = "build_options", .module = version_module },
                 },
             }),
         });

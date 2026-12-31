@@ -6,7 +6,7 @@ Butter is a small, statically-typed scripting language with a lexer,
 parser, bytecode compiler, and VM, all written in [Zig](https://ziglang.org/).
 It's built for writing basic CLI tools: variables, functions, arrays,
 structs/enums, `map`/`list` values, string/JSON handling, and a standard
-library for filesystem, process, environment, and time/random access.
+library for filesystem, process, network, environment, and time/random access.
 
 ```butter
 func fib(int n) -> int {
@@ -58,6 +58,7 @@ butter path/to/program.butter                # run a file
 butter --stdin < path/to/program.butter       # read the program from stdin
 butter --disassemble path/to/program.butter   # print compiled bytecode instead of running it
 butter path/to/program.butter -- foo bar      # program sees `args` == ["foo", "bar"]
+butter --version                              # print the butter version
 ```
 
 ## Editor support

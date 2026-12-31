@@ -1,0 +1,19 @@
+list nums := [10, 20, 30, 40]
+
+int removed := delete(nums, 1)
+print removed
+print len(nums)
+for i in 0..len(nums) {
+    print nums[i]
+}
+
+map config := { "width": 80, "height": 24 }
+print delete(config, "height")
+print delete(config, "height")
+print has(config, "width")
+
+try {
+    delete(nums, 100)
+} catch e {
+    print e.message
+}
