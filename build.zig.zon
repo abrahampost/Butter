@@ -1,6 +1,6 @@
 .{
     .name = .butter,
-    .version = "0.1.0",
+    .version = "0.2.2",
     .fingerprint = 0xd4e818f87eb4cfca,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},
