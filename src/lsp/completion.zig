@@ -18,24 +18,13 @@
 //! (see the top-level design plan's Phase 2 list).
 
 const std = @import("std");
+const lexer = @import("butter").lexer;
 const workspace = @import("workspace.zig");
 const symbols = @import("symbols.zig");
 const scope_mod = @import("scope.zig");
 const protocol = @import("protocol.zig");
 const tk = @import("tokens.zig");
 const builtins = @import("builtins.zig");
-
-const keywords = [_][]const u8{
-    "print",  "if",     "else",    "while",  "or",     "and",    "true",
-    "false",  "int",    "float",   "bool",   "string", "func",   "return",
-    "for",    "in",     "import",  "export", "len",    "read",   "write",
-    "stdin",  "stdout", "stderr",  "open",   "close",  "append", "map",
-    "list",   "push",   "keys",    "has",    "delete", "json",   "stringify",
-    "null",   "args",   "getenv",  "hasenv", "exit",   "throw",  "try",
-    "catch",  "exists", "listDir", "remove", "rename", "mkdir",  "exec",
-    "now",    "random", "struct",  "enum",   "ord",    "chr",    "join",
-    "listen", "accept", "connect",
-};
 
 const stdlib_imports = [_][]const u8{ "math.std.butter", "collections.std.butter", "string.std.butter", "io.std.butter", "json.std.butter", "http.std.butter" };
 
@@ -96,7 +85,7 @@ fn findContext(tokens: []const tk.Token, pos: tk.Position) struct { ctx: Context
 }
 
 fn completeGeneral(allocator: std.mem.Allocator, analysis: *const workspace.Analysis, mod_analysis: workspace.ModuleAnalysis, pos: protocol.Position, prefix: []const u8, out: *std.ArrayList(protocol.CompletionItem)) !void {
-    for (keywords) |kw| {
+    for (lexer.keywords.keys()) |kw| {
         if (std.mem.startsWith(u8, kw, prefix)) {
             const info = builtins.lookupByName(kw);
             try out.append(allocator, .{
@@ -360,4 +349,16 @@ test "complete offers stdlib names for an import path" {
     // Inside the quotes, between "ma" and the closing '"'.
     const items = try complete(arena_state.allocator(), &a, mod, live, .{ .line = 0, .character = 10 });
     try testing.expect(hasLabel(items, "math.std.butter"));
+}
+
+test "complete offers every lexer keyword" {
+    const gpa = testing.allocator;
+    var a = try analyzeOk(gpa, "print 1\n");
+    defer a.deinit();
+    const mod = a.findModule("<test>").?;
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const items = try complete(arena_state.allocator(), &a, mod, "", .{ .line = 0, .character = 0 });
+    for (lexer.keywords.keys()) |kw| try testing.expect(hasLabel(items, kw));
 }

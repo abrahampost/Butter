@@ -5,16 +5,22 @@
   "fileTypes": ["butter"],
   "patterns": [
     { "include": "#comments" },
-    { "include": "#strings" },
-    { "include": "#numbers" },
-    { "include": "#keywords" },
-    { "include": "#constants" },
-    { "include": "#functions" },
-    { "include": "#types" },
-    { "include": "#operators" },
-    { "include": "#punctuation" }
+    { "include": "#expression" }
   ],
   "repository": {
+    "expression": {
+      "patterns": [
+        { "include": "#strings" },
+        { "include": "#numbers" },
+        { "include": "#keywords" },
+        { "include": "#constants" },
+        { "include": "#functions" },
+        { "include": "#types" },
+        { "include": "#operators" },
+        { "include": "#punctuation" }
+      ]
+    },
+
     "comments": {
       "patterns": [
         {
@@ -31,12 +37,37 @@
       "patterns": [
         {
           "name": "constant.character.escape.butter",
-          "match": "\\\\(n|t|\\\\|\")"
+          "match": "\\\\(n|t|\\\\|\"|\\$)"
         },
         {
           "name": "invalid.illegal.unrecognized-escape.butter",
           "match": "\\\\."
-        }
+        },
+        { "include": "#interpolation" }
+      ]
+    },
+
+    "interpolation": {
+      "name": "meta.interpolation.butter",
+      "begin": "\\$\\{",
+      "end": "\\}",
+      "beginCaptures": { "0": { "name": "punctuation.definition.interpolation.begin.butter" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.interpolation.end.butter" } },
+      "contentName": "meta.embedded.line.butter",
+      "patterns": [
+        { "include": "#interpolation-braces" },
+        { "include": "#expression" }
+      ]
+    },
+
+    "interpolation-braces": {
+      "begin": "\\{",
+      "end": "\\}",
+      "beginCaptures": { "0": { "name": "punctuation.section.braces.butter" } },
+      "endCaptures": { "0": { "name": "punctuation.section.braces.butter" } },
+      "patterns": [
+        { "include": "#interpolation-braces" },
+        { "include": "#expression" }
       ]
     },
 
@@ -57,7 +88,7 @@
       "patterns": [
         {
           "name": "keyword.control.butter",
-          "match": "\\b(if|else|while|for|in|try|catch|return|exit)\\b"
+          "match": "\\b(if|else|while|for|in|try|catch|throw|break|continue|return|exit)\\b"
         },
         {
           "name": "keyword.control.import.butter",
@@ -107,7 +138,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.butter",
-          "match": "\\b(print|len|read|write|open|close|push|keys|has|delete|json|stringify|getenv|hasenv|exists|listDir|remove|rename|mkdir|exec|listen|accept|connect|now|random)\\b"
+          "match": "\\b(print|len|read|write|open|close|push|keys|has|delete|json|stringify|getenv|hasenv|exists|listDir|remove|rename|mkdir|exec|listen|accept|connect|now|random|ord|chr|join)\\b"
         },
         {
           "name": "entity.name.function.butter",

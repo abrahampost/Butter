@@ -107,6 +107,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    integration_tests.root_module.addAnonymousImport("butter_grammar", .{
+        .root_source_file = b.path("editors/vscode-butter/syntaxes/butter.tmLanguage.json"),
+    });
     const run_integration_tests = b.addRunArtifact(integration_tests);
 
     const integration_test_step = b.step("test-integration", "Run the .butter program integration tests");

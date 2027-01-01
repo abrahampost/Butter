@@ -859,3 +859,41 @@ test "compile error line: duplicate function declaration reports the second decl
         5,
     );
 }
+
+/// Whether a `\b(a|b)\b` or `\ba\b` pattern in the grammar lists `word`.
+fn grammarListsWord(value: std.json.Value, word: []const u8) bool {
+    switch (value) {
+        .array => |items| for (items.items) |item| {
+            if (grammarListsWord(item, word)) return true;
+        },
+        .object => |fields| {
+            if (fields.get("match")) |match| {
+                const pattern = match.string;
+                if (std.mem.startsWith(u8, pattern, "\\b") and std.mem.endsWith(u8, pattern, "\\b") and pattern.len > 4) {
+                    var words = std.mem.tokenizeAny(u8, pattern[2 .. pattern.len - 2], "(|)");
+                    while (words.next()) |listed| {
+                        if (std.mem.eql(u8, listed, word)) return true;
+                    }
+                }
+            }
+            for (fields.values()) |field| {
+                if (grammarListsWord(field, word)) return true;
+            }
+        },
+        else => {},
+    }
+    return false;
+}
+
+test "the editor grammar highlights every lexer keyword" {
+    const grammar = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @embedFile("butter_grammar"), .{});
+    defer grammar.deinit();
+
+    var missing: usize = 0;
+    for (butter.lexer.keywords.keys()) |keyword| {
+        if (grammarListsWord(grammar.value, keyword)) continue;
+        std.debug.print("grammar has no pattern for keyword '{s}'\n", .{keyword});
+        missing += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), missing);
+}

@@ -103,7 +103,7 @@ pub const TokenType = enum {
     eof,
 };
 
-const keywords = std.StaticStringMap(TokenType).initComptime(.{
+pub const keywords = std.StaticStringMap(TokenType).initComptime(.{
     .{ "print", .kw_print },
     .{ "if", .kw_if },
     .{ "else", .kw_else },
